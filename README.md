@@ -11,8 +11,12 @@ review of the finished render by an AI.
   <img src="docs/shots/panel-light.png" width="300" alt="Composer, light theme">
 </p>
 
-The panels above are drawn by the test suite on a test scene; the review in them is a
-made-up sample, not the answer of a model.
+**[Website](https://shimodos.github.io/composer-site/)**
+
+The screenshots are painted by the panel itself inside 3ds Max (`tools/make_shots.ps1`)
+on a stand-in scene: a camera and a few boxes placed like the furniture of the author's
+render, which is the picture under the grids. The review in them is a sample written by
+hand, not the answer of a model.
 
 ## How it is meant to be used
 
@@ -30,7 +34,7 @@ Everything in step 1 works without a network and without any key.
   triangle, golden spiral, dynamic symmetry, centre cross, custom divisions, and a crop to
   another format. Own colour for each, opacity and line width for all.
 
-  <img src="docs/shots/grids.png" width="610" alt="The grids">
+  <img src="docs/shots/grids.jpg" width="610" alt="The grids">
 
 - **A crop you can shrink.** Pick a format and pull the size down to see how the shot could
   be cropped in; what the crop cuts off is shaded.
@@ -130,6 +134,7 @@ One file, `src/composer.py`, with no dependencies beyond what 3ds Max ships.
 | `tests/run_tests.ps1 -Years 2024,2026` | runs `tests/test_composer.py` inside 3ds Max through `3dsmaxbatch.exe` and prints the report; pictures of the panel and the grids go to `tests/out` |
 | `tools/build_mzp.ps1` | builds `dist/Composer_<version>.mzp` |
 | `tools/make_icons.ps1` | draws the toolbar icons and `docs/icon-256.png` |
+| `tools/make_shots.ps1` | paints the screenshots of `docs/shots` and the slides of the website with the real panel |
 
 The tests never call an AI service: the network is stood in for. They also walk the source
 and fail when a text of the panel has no Ukrainian or Russian translation.

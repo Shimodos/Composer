@@ -29,4 +29,5 @@ What is planned, roughly in this order. Nothing here is promised or dated.
 
 ## Other
 
-- A website and screenshots from real scenes.
+- Screenshots from real scenes: the ones on the website are painted over a render, on a
+  stand-in scene of boxes.

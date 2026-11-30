@@ -1,0 +1,66 @@
+{
+  "width": 1168,
+  "height": 632,
+  "themes": {
+    "dark": [
+      {
+        "image": "dark-00.jpg",
+        "caption": "Composition grids over the viewport, fitted to the render frame"
+      },
+      {
+        "image": "dark-01.jpg",
+        "caption": "Nine grids, each in its own colour; the spiral and the triangle flip"
+      },
+      {
+        "image": "dark-02.jpg",
+        "caption": "Pick a format and shrink the crop to see how the shot could be cut in"
+      },
+      {
+        "image": "dark-03.jpg",
+        "caption": "Camera hints: horizon, verticals, lens and height, with buttons that fix them"
+      },
+      {
+        "image": "dark-04.jpg",
+        "caption": "Select decor: how far it is from the nearest line and power point, and a button to move it"
+      },
+      {
+        "image": "dark-05.jpg",
+        "caption": "Check the whole frame: what its edges cut and how it weighs left against right"
+      },
+      {
+        "image": "dark-06.jpg",
+        "caption": "After the render: an AI review of the picture, its issues as pins over the viewport"
+      }
+    ],
+    "light": [
+      {
+        "image": "light-00.jpg",
+        "caption": "Composition grids over the viewport, fitted to the render frame"
+      },
+      {
+        "image": "light-01.jpg",
+        "caption": "Nine grids, each in its own colour; the spiral and the triangle flip"
+      },
+      {
+        "image": "light-02.jpg",
+        "caption": "Pick a format and shrink the crop to see how the shot could be cut in"
+      },
+      {
+        "image": "light-03.jpg",
+        "caption": "Camera hints: horizon, verticals, lens and height, with buttons that fix them"
+      },
+      {
+        "image": "light-04.jpg",
+        "caption": "Select decor: how far it is from the nearest line and power point, and a button to move it"
+      },
+      {
+        "image": "light-05.jpg",
+        "caption": "Check the whole frame: what its edges cut and how it weighs left against right"
+      },
+      {
+        "image": "light-06.jpg",
+        "caption": "After the render: an AI review of the picture, its issues as pins over the viewport"
+      }
+    ]
+  }
+}
