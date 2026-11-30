@@ -1,0 +1,1099 @@
+"""Headless checks for composer.py.
+
+Run inside 3ds Max through tests/run_tests.ps1 (3dsmaxbatch). Checks the grid
+geometry, opens the panel and switches grids, writing a report to
+%CP_OUT%\\report_<max year>.txt and pictures of the panel and of every grid
+next to it.
+"""
+import math
+import os
+import sys
+import time
+import traceback
+
+try:
+    from PySide6 import QtCore, QtGui, QtWidgets
+except ImportError:
+    from PySide2 import QtCore, QtGui, QtWidgets
+
+from pymxs import runtime as rt
+
+# The checks change render settings: never in a 3ds Max someone is working in.
+# maxOps.isInNonInteractiveMode() is true under 3dsmaxbatch (2024 and 2026).
+if not rt.maxOps.isInNonInteractiveMode():
+    raise RuntimeError("test_composer.py changes the scene: run it with tests/run_tests.ps1, "
+                       "not in an open 3ds Max")
+
+SRC = os.environ["CP_SRC"]
+OUT = os.environ["CP_OUT"]
+YEAR = int(list(rt.maxVersion())[7])
+REPORT = os.path.join(OUT, "report_{}.txt".format(YEAR))
+
+failed = []
+report = open(REPORT, "w", encoding="utf-8")
+
+
+def log(*args):
+    # Flushed line by line: if Max itself dies, the report shows how far we got.
+    report.write(" ".join(str(a) for a in args) + "\n")
+    report.flush()
+    os.fsync(report.fileno())
+
+
+def check(name, condition, detail=""):
+    if condition:
+        log("ok    ", name)
+    else:
+        failed.append(name)
+        log("FAIL  ", name, detail)
+
+
+def pump(ms=0):
+    """Let Qt timers and queued events run."""
+    app = QtWidgets.QApplication.instance()
+    end = time.time() + ms / 1000.0
+    app.processEvents()
+    while time.time() < end:
+        app.processEvents()
+        time.sleep(0.01)
+
+
+def near(a, b, eps=1e-6):
+    return abs(a - b) <= eps
+
+
+def open_panel():
+    rt.python.ExecuteFile(SRC)
+    mod = sys.modules.get("adtools_composer")
+    return mod, getattr(mod, "composer", None)
+
+
+def perpendicular(line_a, line_b, aspect):
+    """True when two lines in frame units are at a right angle on a frame of
+    the given aspect."""
+    ax = (line_a[1][0] - line_a[0][0]) * aspect
+    ay = line_a[1][1] - line_a[0][1]
+    bx = (line_b[1][0] - line_b[0][0]) * aspect
+    by = line_b[1][1] - line_b[0][1]
+    return abs(ax * bx + ay * by) < 1e-6
+
+
+def geometry_checks(mod):
+    g = mod.grid_shapes
+    thirds = g("thirds", 16.0 / 9.0)
+    check("thirds: four lines", len(thirds) == 4, len(thirds))
+    check("thirds: at 1/3 and 2/3",
+          near(thirds[0][0][0][0], 1.0 / 3.0) and near(thirds[1][0][0][0], 2.0 / 3.0)
+          and near(thirds[2][0][0][1], 1.0 / 3.0) and near(thirds[3][0][0][1], 2.0 / 3.0))
+    phi = g("phi", 1.5)
+    check("golden ratio: at 0.382 and 0.618",
+          near(phi[0][0][0][0], 0.381966, 1e-5) and near(phi[1][0][0][0], 0.618034, 1e-5))
+    check("custom: 2 x 3 divisions give five lines", len(g("custom", 1.5, divs=(2, 3))) == 5)
+    check("custom: no divisions give none", g("custom", 1.5, divs=(0, 0)) == [])
+    check("cross: through the middle", g("cross", 1.5)[0][0] == [(0.5, 0.0), (0.5, 1.0)])
+
+    check("crop 1:1 in 16:9 is 0.5625 wide",
+          near(mod.inscribed(16.0 / 9.0, 1.0)[2], 0.5625) and near(mod.inscribed(16.0 / 9.0, 1.0)[3], 1.0))
+    check("crop 16:9 in a square is 0.5625 high", near(mod.inscribed(1.0, 16.0 / 9.0)[3], 0.5625))
+
+    for aspect in (16.0 / 9.0, 1.0, 9.0 / 16.0):
+        tag = "aspect {:.2f}".format(aspect)
+        for variant in (0, 1):
+            tri = [s[0] for s in g("triangle", aspect, variant)]
+            check("triangle {} v{}: perpendiculars".format(tag, variant),
+                  len(tri) == 3 and perpendicular(tri[0], tri[1], aspect)
+                  and perpendicular(tri[0], tri[2], aspect))
+        dyn = g("dynamic", aspect)
+        check("dynamic {}: two diagonals, four reciprocals".format(tag),
+              len(dyn) == 6 and [s[2] for s in dyn] == [False, False, True, True, True, True])
+        # Reciprocals from the top left and the bottom right corner cross the
+        # diagonal that runs from the bottom left to the top right; the other two the other one.
+        check("dynamic {}: reciprocals at a right angle".format(tag),
+              perpendicular(dyn[0][0], dyn[2][0], aspect) and perpendicular(dyn[1][0], dyn[3][0], aspect)
+              and perpendicular(dyn[1][0], dyn[4][0], aspect) and perpendicular(dyn[0][0], dyn[5][0], aspect))
+        inside = all(-1e-6 <= x <= 1 + 1e-6 and -1e-6 <= y <= 1 + 1e-6
+                     for s in dyn for x, y in s[0])
+        check("dynamic {}: inside the frame".format(tag), inside)
+        for variant in range(4):
+            shapes = g("spiral", aspect, variant)
+            curve = shapes[-1][0]
+            points = [p for s in shapes for p in s[0]]
+            check("spiral {} v{}: inside the frame".format(tag, variant),
+                  all(-1e-6 <= x <= 1 + 1e-6 and -1e-6 <= y <= 1 + 1e-6 for x, y in points))
+            steps = [math.hypot((curve[i + 1][0] - curve[i][0]) * aspect,
+                                curve[i + 1][1] - curve[i][1]) for i in range(len(curve) - 1)]
+            check("spiral {} v{}: one unbroken curve".format(tag, variant),
+                  len(curve) > 60 and max(steps) < 0.15, max(steps))
+            # Not stretched: the first square is a square on the frame.
+            square = shapes[0][0]
+            side_a = math.hypot((square[1][0] - square[0][0]) * aspect, square[1][1] - square[0][1])
+            side_b = math.hypot((square[2][0] - square[1][0]) * aspect, square[2][1] - square[1][1])
+            check("spiral {} v{}: squares stay square".format(tag, variant),
+                  near(side_a, side_b, 1e-6), (side_a, side_b))
+
+
+def hint(panel, key):
+    for item in panel.hints:
+        if item["key"] == key:
+            return item
+    return None
+
+
+def camera_checks(mod, panel):
+    sin, cos, rad = math.sin, math.cos, math.radians
+    # --- the maths ---
+    check("angles: level camera", mod.camera_angles((1, 0, 0), (0, 1, 0)) == (0.0, 0.0))
+    pitch, roll = mod.camera_angles((1, 0, 0), (0, cos(rad(10)), -sin(rad(10))))
+    check("angles: looking 10 down", near(pitch, -10.0, 1e-6) and near(roll, 0.0, 1e-6), (pitch, roll))
+    pitch, roll = mod.camera_angles((cos(rad(5)), 0, sin(rad(5))), (0, 1, 0))
+    check("angles: rolled 5", near(pitch, 0.0, 1e-6) and near(roll, 5.0, 1e-6), (pitch, roll))
+    check("angles: straight down has no roll", mod.camera_angles((1, 0, 0), (0, 0, -1)) == (-90.0, 0.0))
+    check("focal length of a 54.43 fov is 35 mm", near(mod.focal_length(54.4322), 35.0, 0.01))
+
+    base = {"name": "c", "pitch": 0.0, "roll": 0.0, "fov": 45.0, "can_correct": True,
+            "corrected": False, "height_m": 1.2}
+    levels = lambda **kw: dict((h["key"], h) for h in mod.camera_hints(dict(base, **kw)))
+    good = levels()
+    check("hints: a level camera is all fine",
+          [good[k]["level"] for k in ("roll", "verticals", "lens", "height")] == ["ok", "ok", "ok", "info"]
+          and not any(h["fixes"] for h in good.values()))
+    check("hints: roll offers to level",
+          levels(roll=1.2)["roll"]["level"] == "warn"
+          and levels(roll=1.2)["roll"]["fixes"] == [("Level", "level_roll")]
+          and "left" in levels(roll=1.2)["roll"]["text"] and "right" in levels(roll=-1.2)["roll"]["text"])
+    tilted = levels(pitch=-4.0)["verticals"]
+    check("hints: small pitch offers both fixes",
+          tilted["level"] == "warn" and [f[1] for f in tilted["fixes"]] == ["auto_tilt", "level_pitch"]
+          and "down" in tilted["text"])
+    check("hints: no in-camera correction for a camera without it",
+          [f[1] for f in levels(pitch=3.0, can_correct=False)["verticals"]["fixes"]] == ["level_pitch"])
+    check("hints: corrected verticals are fine", levels(pitch=-4.0, corrected=True)["verticals"]["level"] == "ok")
+    steep = levels(pitch=-40.0)["verticals"]
+    check("hints: a steep angle is left alone", steep["level"] == "info" and steep["fixes"] == [])
+    check("hints: very wide lens warns", levels(fov=100.0)["lens"]["level"] == "warn")
+    check("hints: no height without units", "height" not in levels(height_m=None))
+
+    # --- a camera with a target ---
+    check("no camera in the view: no hints", panel.hints == [] and panel.camera_label.text() == "")
+    scale = mod.units_per_metre()
+    check("units per metre known", scale is not None and scale > 0, scale)
+    cam = rt.Targetcamera(pos=rt.Point3(0, -300, 120),
+                          target=rt.Targetobject(pos=rt.Point3(0, 0, 100)))
+    rt.viewport.setCamera(cam)
+    # Creating the camera from Python is itself on the undo stack here, and
+    # one undo would take it away together with the fix (probed in 2024).
+    rt.clearUndoBuffer()
+    panel.poll_camera()
+    info = mod.read_camera(cam)
+    check("target camera: pitch read from the scene",
+          near(info["pitch"], -math.degrees(math.atan(20.0 / 300.0)), 1e-3) and near(info["roll"], 0.0, 1e-3),
+          info)
+    check("target camera: height in metres", near(info["height_m"], 120.0 / scale, 1e-4), info["height_m"])
+    check("panel names the camera", panel.camera_label.text() == str(cam.name))
+    check("panel warns about the verticals",
+          hint(panel, "verticals")["level"] == "warn" and list(panel.hint_buttons) == ["level_pitch"],
+          (panel.hints, list(panel.hint_buttons)))
+    panel.hint_buttons["level_pitch"].click()
+    check("level camera: target comes to the camera's height",
+          near(float(cam.target.pos.z), 120.0, 1e-3) and hint(panel, "verticals")["level"] == "ok",
+          float(cam.target.pos.z))
+    rt.execute("max undo")
+    panel.poll_camera()
+    check("level camera: one undo takes it back",
+          near(float(cam.target.pos.z), 100.0, 1e-3) and hint(panel, "verticals")["level"] == "warn",
+          float(cam.target.pos.z))
+
+    cam.controller.Roll_Angle = 7.0
+    panel.poll_camera()
+    check("target camera: roll read from the scene", near(abs(mod.read_camera(cam)["roll"]), 7.0, 1e-3),
+          mod.read_camera(cam))
+    check("panel warns about the horizon", hint(panel, "roll")["level"] == "warn")
+    panel.hint_buttons["level_roll"].click()
+    check("level: the roll of the look-at is cleared",
+          near(float(cam.controller.Roll_Angle), 0.0) and hint(panel, "roll")["level"] == "ok")
+
+    # --- a free camera ---
+    d = (0.0, cos(rad(10)), -sin(rad(10)))
+    r0, u0 = mod.level_axes(d)
+    a = rad(6)
+    right = tuple(cos(a) * r0[i] + sin(a) * u0[i] for i in range(3))
+    up = tuple(-sin(a) * r0[i] + cos(a) * u0[i] for i in range(3))
+    free = rt.Freecamera()
+    free.transform = rt.Matrix3(rt.Point3(*right), rt.Point3(*up),
+                                rt.Point3(-d[0], -d[1], -d[2]), rt.Point3(50, -200, 140))
+    rt.viewport.setCamera(free)
+    panel.poll_camera()
+    info = mod.read_camera(free)
+    check("free camera: pitch and roll read", near(info["pitch"], -10.0, 1e-3) and near(info["roll"], 6.0, 1e-3), info)
+    panel.hint_buttons["level_roll"].click()
+    info = mod.read_camera(free)
+    pos = free.transform.row4
+    check("free camera: levelled where it stands, still looking the same way",
+          near(info["roll"], 0.0, 1e-3) and near(info["pitch"], -10.0, 1e-3)
+          and near(float(pos.x), 50.0, 1e-3) and near(float(pos.y), -200.0, 1e-3)
+          and near(float(pos.z), 140.0, 1e-3), info)
+    panel.hint_buttons["level_pitch"].click()
+    info = mod.read_camera(free)
+    check("free camera: level camera looks at the horizon",
+          near(info["pitch"], 0.0, 1e-3) and near(info["roll"], 0.0, 1e-3), info)
+
+    # --- Corona camera (when Corona is installed) ---
+    if getattr(rt, "CoronaCam", None) is not None:
+        corona = rt.CoronaCam(pos=rt.Point3(200, -300, 120))
+        corona.target.pos = rt.Point3(200, 0, 100)
+        rt.viewport.setCamera(corona)
+        panel.poll_camera()
+        check("corona: both fixes offered",
+              list(panel.hint_buttons) == ["auto_tilt", "level_pitch"], list(panel.hint_buttons))
+        panel.hint_buttons["auto_tilt"].click()
+        check("corona: verticals corrected in the camera",
+              bool(corona.autoVerticalTilt) and hint(panel, "verticals")["level"] == "ok"
+              and near(float(corona.target.pos.z), 100.0, 1e-3), panel.hints)
+    else:
+        log("note   Corona is not installed here: its camera is not checked")
+
+    # Left for the pictures: a camera with something to say about.
+    cam.controller.Roll_Angle = 2.0
+    rt.viewport.setCamera(cam)
+    panel.poll_camera()
+
+
+def cube(x, y, z, size=20.0):
+    half = size / 2.0
+    return [(x + dx, y + dy, z + dz) for dx in (-half, half) for dy in (-half, half)
+            for dz in (0.0, size)]
+
+
+def centre_of(mod, view, node):
+    return mod.box_centre(mod.frame_box(view, mod.world_corners(node)))
+
+
+def object_checks(mod, panel):
+    # --- the maths: a level camera at (0, -400, 150) looking along +Y ---
+    view = {"rows": ((1.0, 0.0, 0.0), (0.0, 0.0, -1.0), (0.0, 1.0, 0.0), (0.0, -150.0, -400.0)),
+            "tan": math.tan(math.radians(45.0) / 2.0), "aspect": 16.0 / 9.0}
+    seen = mod.project(view, (0.0, 0.0, 150.0))
+    check("project: straight ahead is the middle of the frame",
+          near(seen[0], 0.5) and near(seen[1], 0.5) and near(seen[2], 400.0), seen)
+    check("project: behind the camera is nothing", mod.project(view, (0.0, -500.0, 0.0)) is None)
+    right_edge = mod.project(view, (400.0 * view["tan"], 0.0, 150.0))
+    check("project: the field of view is the width of the frame", near(right_edge[0], 1.0), right_edge)
+    back = mod.unproject_to_height(view, 0.3, 0.8, 0.0)
+    again = mod.project(view, back)
+    check("unproject: back on the floor where it is seen",
+          near(back[2], 0.0) and near(again[0], 0.3, 1e-9) and near(again[1], 0.8, 1e-9), (back, again))
+    check("unproject: the floor is never seen above the horizon",
+          mod.unproject_to_height(view, 0.5, 0.2, 0.0) is None)
+    right, forward = mod.floor_axes(view)
+    check("floor axes", right == (1.0, 0.0, 0.0) and forward == (0.0, 1.0, 0.0), (right, forward))
+
+    corners = cube(60.0, 0.0, 0.0)
+    anchor = (60.0, 0.0, 10.0)
+    start = mod.box_centre(mod.frame_box(view, corners))
+    move = mod.solve_move(view, corners, anchor, (2.0 / 3.0, start[1]), sideways=right)
+    moved = [(c[0] + move[0], c[1] + move[1], c[2]) for c in corners]
+    check("solve: sideways to a line",
+          near(mod.box_centre(mod.frame_box(view, moved))[0], 2.0 / 3.0, 1e-5) and near(move[1], 0.0)
+          and move[2] == 0.0, move)
+    move = mod.solve_move(view, corners, anchor, (1.0 / 3.0, 2.0 / 3.0))
+    moved = [(c[0] + move[0], c[1] + move[1], c[2]) for c in corners]
+    there = mod.box_centre(mod.frame_box(view, moved))
+    check("solve: along the floor to a point",
+          near(there[0], 1.0 / 3.0, 1e-5) and near(there[1], 2.0 / 3.0, 1e-5), (move, there))
+    check("solve: a point in the sky cannot be reached",
+          mod.solve_move(view, corners, anchor, (0.5, 0.1)) is None)
+
+    lines, points = mod.grid_targets("thirds", 16.0 / 9.0)
+    check("targets: thirds have two lines and four points", len(lines) == 2 and len(points) == 4)
+    check("targets: dynamic symmetry has five points", len(mod.grid_targets("dynamic", 1.5)[1]) == 5)
+    eye = mod.grid_targets("spiral", 16.0 / 9.0, 2)[1][0]
+    check("targets: the eye of the spiral is in the frame", 0.0 < eye[0] < 1.0 and 0.0 < eye[1] < 1.0, eye)
+    check("targets: a crop has none", mod.grid_targets("crop", 1.5) == ([], []))
+    check("targets: custom 2 x 1", mod.grid_targets("custom", 1.5, divs=(2, 1))
+          == ([1.0 / 3.0, 2.0 / 3.0], [(1.0 / 3.0, 0.5), (2.0 / 3.0, 0.5)]))
+    fmt = lambda value: "{:.0f}".format(value)
+    check("words: right", mod.describe_move(view, (10.0, 0.0, 0.0), fmt) == "10 right")
+    check("words: left and further",
+          mod.describe_move(view, (-10.0, 20.0, 0.0), fmt) == "10 left, 20 further")
+    place = mod.placement(view, corners, anchor, lines, points)
+    text = mod.object_hint(0, "Vase", view, place, fmt)
+    check("hint: offers the line and the point",
+          text["level"] == "warn" and [f[1] for f in text["fixes"]] == [("move", 0, "line"), ("move", 0, "point")]
+          and text["text"].startswith("Vase: to the nearest line: ") and "to the power point" in text["text"],
+          text)
+
+    # --- the viewport: our projection against where 3ds Max draws the point ---
+    rt.clearSelection()
+    panel.all_off()
+    cam = rt.Targetcamera(pos=rt.Point3(0, -400, 160),
+                          target=rt.Targetobject(pos=rt.Point3(0, 0, 100)))
+    cameras = [("target camera", cam)]
+    if getattr(rt, "CoronaCam", None) is not None:
+        corona = rt.CoronaCam(pos=rt.Point3(0, -400, 160))
+        corona.target.pos = rt.Point3(0, 0, 100)
+        corona.autoVerticalTilt = True
+        corona.verticalShift = 0.2
+        cameras.append(("corona with tilt and shift", corona))
+    for size in ((1920, 1080), (1000, 2000)):
+        rt.renderWidth, rt.renderHeight = size
+        for name, node in cameras:
+            rt.viewport.setCamera(node)
+            rt.displaySafeFrames = True
+            rt.completeRedraw()
+            scene_view = mod.read_view()
+            left, top, w, h = mod.fit_frame(int(rt.gw.getWinSizeX()), int(rt.gw.getWinSizeY()))
+            rt.gw.setTransform(rt.Matrix3(1))
+            worst = 0.0
+            for p in ((0, 0, 0), (100, 0, 0), (-100, 50, 0), (0, 0, 150), (80, 100, 60)):
+                drawn = rt.gw.wTransPoint(rt.Point3(*p))
+                ours = mod.project(scene_view, p)
+                worst = max(worst, abs(left + ours[0] * w - float(drawn.x)),
+                            abs(top + ours[1] * h - float(drawn.y)))
+            # gw answers in whole pixels, about one to the left and above.
+            check("projection matches the viewport: {} at {}x{}".format(name, size[0], size[1]),
+                  worst < 2.5, worst)
+    rt.renderWidth, rt.renderHeight = 1920, 1080
+    rt.viewport.setCamera(cam)
+    rt.completeRedraw()
+    check("lengths come in the display units", len(mod.format_length(12.5)) > 0, mod.format_length(12.5))
+
+    # --- the panel ---
+    panel.poll()
+    check("no grid: asks for one",
+          panel.object_hints == [] and panel._objects_note.startswith("Turn a grid on"), panel._objects_note)
+    panel.set_grid("crop", True)
+    check("a grid without lines says so", panel._objects_note.startswith("This grid has no lines"))
+    panel.set_grid("crop", False)
+    panel.set_grid("thirds", True)
+    check("nothing selected: asks to select", panel._objects_note.startswith("Select an object"))
+    rt.select(cam)
+    panel.poll()
+    check("a camera is not a thing to place", panel._objects_note.startswith("Select an object"))
+
+    box = rt.Box(length=20, width=20, height=40, pos=rt.Point3(60, 0, 0))
+    box.name = "Vase"
+    rt.select(box)
+    rt.clearUndoBuffer()
+    panel.poll()
+    scene_view = mod.read_view()
+    check("selected object gets a hint with both moves",
+          len(panel.object_hints) == 1 and panel.object_hints[0]["level"] == "warn"
+          and sorted(panel.object_buttons) == [("move", 0, "line"), ("move", 0, "point")]
+          and panel.object_hints[0]["text"].startswith("Vase: to the nearest line: "),
+          panel.object_hints)
+    check("two marks on the viewport", len(panel.overlay.marks) == 2, panel.overlay.marks)
+
+    image = QtGui.QImage(800, 450, QtGui.QImage.Format_RGB32)
+    image.fill(QtGui.QColor("#3c4048"))
+    painter = QtGui.QPainter(image)
+    try:
+        panel.overlay.paint(painter, (0.0, 0.0, 800.0, 450.0))
+    finally:
+        painter.end()
+    image.save(os.path.join(OUT, "marks_{}.png".format(YEAR)))
+
+    panel.object_buttons[("move", 0, "line")].click()
+    u = centre_of(mod, scene_view, box)[0]
+    check("to line: the object is on a third now",
+          min(abs(u - 1.0 / 3.0), abs(u - 2.0 / 3.0)) < 1e-4 and near(float(box.pos.z), 0.0)
+          and near(float(box.pos.y), 0.0, 1e-3), (u, box.pos))
+    check("to line: the hint says so, the point is still offered",
+          "sits on a line" in panel.object_hints[0]["text"] and panel.object_hints[0]["level"] == "ok"
+          and list(panel.object_buttons) == [("move", 0, "point")], panel.object_hints)
+    rt.execute("max undo")
+    panel.poll()
+    check("to line: one undo takes it back", near(float(box.pos.x), 60.0, 1e-3), box.pos)
+
+    panel.object_buttons[("move", 0, "point")].click()
+    u, v = centre_of(mod, scene_view, box)
+    check("to point: the object is on a power point now",
+          min(abs(u - 1.0 / 3.0), abs(u - 2.0 / 3.0)) < 1e-4
+          and min(abs(v - 1.0 / 3.0), abs(v - 2.0 / 3.0)) < 1e-4 and near(float(box.pos.z), 0.0), (u, v))
+    check("to point: nothing left to fix",
+          panel.object_hints[0]["text"] == "Vase sits on a power point"
+          and panel.object_buttons == {} and panel.overlay.marks == [], panel.object_hints)
+
+    # --- what counts as one thing ---
+    child = rt.Sphere(radius=5, pos=rt.Point3(60, 0, 60))
+    child.parent = box
+    rt.select(box)
+    rt.selectMore(child)
+    panel.poll()
+    check("a parent stands for what hangs on it", len(panel.object_hints) == 1, panel.object_hints)
+    for i in range(5):
+        rt.selectMore(rt.Box(length=5, width=5, height=5, pos=rt.Point3(-100 + i * 20, 50, 0)))
+    panel.poll()
+    check("too many objects: asks for fewer",
+          panel.object_hints == [] and panel._objects_note.startswith("Select up to"))
+
+    # Left for the pictures: an object away from the lines.
+    away = rt.Box(length=20, width=20, height=40, pos=rt.Point3(15, 40, 0))
+    away.name = "Vase02"
+    rt.select(away)
+    panel.poll()
+
+
+def frame_checks(mod, panel):
+    # --- the maths ---
+    items = [
+        ("Wall", (-0.2, -0.1, 1.2, 1.1)),           # the room: never reported
+        ("Chair", (0.88, 0.5, 1.08, 0.8)),          # 40% of it past the right edge
+        ("Lamp", (0.3, -0.18, 0.4, 0.02)),          # a tenth of it shows at the top
+        ("Plant", (0.002, 0.4, 0.1, 0.7)),          # touches the left edge
+        ("Table", (0.4, 0.5, 0.6, 0.7)),            # fine
+        ("Outside", (1.2, 0.2, 1.4, 0.4)),          # not in the frame
+    ]
+    hints, picks = mod.frame_check(items)
+    texts = dict((h["key"], h["text"]) for h in hints)
+    check("frame: what is cut, what barely shows, what touches",
+          [items[i][0] for i in picks] == ["Chair", "Plant", "Lamp"]
+          and texts["edge0"] == "Chair is cut by the right edge, 40% of it is outside"
+          and texts["edge1"] == "Plant touches the left edge: give it some air"
+          and texts["edge2"].startswith("Lamp barely shows at the top edge"), (hints, picks))
+    check("frame: every find can be selected",
+          [h["fixes"] for h in hints[:3]] == [[("Select", ("select", n))] for n in range(3)])
+    check("frame: balance is told", texts["balance"].startswith("Left and right are in balance"),
+          texts["balance"])
+    lean = mod.frame_check([("A", (0.1, 0.3, 0.4, 0.7)), ("B", (0.7, 0.5, 0.75, 0.6))])[0]
+    check("frame: a lean is a warning, clean edges are fine",
+          [h["level"] for h in lean] == ["ok", "warn"] and "leans to the left" in lean[1]["text"], lean)
+    crowd = [("Box{}".format(i), (0.95, 0.1 * i, 1.05, 0.1 * i + 0.05)) for i in range(9)]
+    hints, picks = mod.frame_check(crowd)
+    check("frame: a long list is cut short",
+          len(picks) == 6 and hints[6]["text"] == "and 3 more at the edges")
+    check("frame: an empty view says nothing",
+          mod.frame_check([]) == ([], []) and mod.frame_check(items[:1]) == ([], []))
+
+    # --- the scene: the camera and the objects object_checks left ---
+    check("frame: asks for a check first",
+          panel.frame_hints == [] and panel.frame_layout.itemAt(0).widget().text().startswith("Press Check"))
+    view = mod.read_view()
+    spot = mod.unproject_to_height(view, 0.985, 0.75, 0.0)     # on the floor, into the right edge
+    edge_box = rt.Box(length=20, width=20, height=20, pos=rt.Point3(spot[0], spot[1], 0))
+    edge_box.name = "EdgeBox"
+    hidden = rt.Box(length=20, width=20, height=20, pos=rt.Point3(spot[0], spot[1] + 30, 0))
+    hidden.name = "HiddenBox"
+    hidden.isHidden = True
+    panel.frame_btn.click()
+    found = [h["text"] for h in panel.frame_hints]
+    check("frame: the object at the edge is found",
+          any(t.startswith("EdgeBox is cut by the right edge") for t in found), found)
+    check("frame: hidden objects are left out", not any("HiddenBox" in t for t in found), found)
+    check("frame: balance and status",
+          panel.frame_hints[-1]["key"] == "balance"
+          and panel.status_label.text().startswith("Frame checked: "), panel.status_label.text())
+    number = [n for n, node in enumerate(panel._frame_nodes) if str(node.name) == "EdgeBox"][0]
+    panel.frame_buttons[("select", number)].click()
+    check("frame: Select picks the object",
+          [str(n.name) for n in rt.selection] == ["EdgeBox"]
+          and panel.status_label.text() == "Selected EdgeBox", [str(n.name) for n in rt.selection])
+    check("frame: and the hints for the selection follow",
+          len(panel.object_hints) == 1 and panel.object_hints[0]["text"].startswith("EdgeBox"),
+          panel.object_hints)
+    rt.delete(edge_box)
+    panel.frame_buttons[("select", number)].click()
+    check("frame: an object deleted since the check is said to be gone",
+          panel.status_label.text() == "That object is gone, check again", panel.status_label.text())
+
+    # Left for the pictures: a check on show, the vase selected again.
+    panel.frame_btn.click()
+    for node in rt.objects:
+        if str(node.name) == "Vase02":
+            rt.select(node)
+    panel.poll()
+
+
+ANSWER = {
+    "summary": "A calm frame, but the vase pulls the eye out of it.",
+    "score": 6,
+    "strengths": ["The horizon is level", "Good depth from the rug to the window"],
+    "issues": [
+        {"title": "Vase cut by the edge", "severity": "high", "x": 0.97, "y": 0.6,
+         "advice": "Move it a third of its width into the frame"},
+        {"title": "Empty left side", "severity": "low", "x": -0.2, "y": 1.4,
+         "advice": "Bring the chair closer to the left third"},
+    ],
+    "crop": "A 4:5 crop would lose the empty ceiling",
+}
+
+
+def api_answer(payload, stop_reason="end_turn"):
+    return {"type": "message", "model": "claude-opus-5-5", "stop_reason": stop_reason,
+            "content": [{"type": "thinking", "thinking": ""},
+                        {"type": "text", "text": payload}]}
+
+
+def raises(mod, call):
+    try:
+        call()
+    except mod.ReviewError as e:
+        return str(e)
+    return None
+
+
+def wait_for(condition, seconds=5.0):
+    end = time.time() + seconds
+    while time.time() < end and not condition():
+        pump(50)
+    return condition()
+
+
+def provider_checks(mod, panel, calls, render):
+    """The other services a review can be asked of."""
+    import json
+
+    guesses = [mod.guess_provider(k) for k in
+               ("sk-ant-api03-x", "sk-or-v1-abc", "sk-proj-abc", "sk-abc", "AIzaSyX", "xai-abc", " zzz", "")]
+    check("services: a key names its service",
+          guesses == ["anthropic", "openrouter", "openai", "openai", "gemini", "xai", None, None], guesses)
+    check("services: the five on offer",
+          list(mod.PROVIDER_IDS) == ["anthropic", "openai", "gemini", "xai", "openrouter"])
+
+    # --- the Responses API: OpenAI, xAI, OpenRouter ---
+    for provider, url, model in (
+            ("openai", "https://api.openai.com/v1/responses", "gpt-6.2-astra"),
+            ("xai", "https://api.x.ai/v1/responses", "grok-4.7"),
+            ("openrouter", "https://openrouter.ai/api/v1/responses", "google/gemini-3-flash-preview")):
+        got_url, headers, body = mod.review_request(" k ", "QUJD", "image/jpeg", "ctx", "Russian", provider)
+        sent = json.loads(body.decode("utf-8"))
+        check("services: {} - endpoint, key, model".format(provider),
+              got_url == url and headers["Authorization"] == "Bearer k" and sent["model"] == model
+              and "x-api-key" not in headers, (got_url, headers, sent["model"]))
+        user = sent["input"][1]["content"]
+        check("services: {} - instructions, text, picture".format(provider),
+              sent["input"][0]["role"] == "system" and "Write every text in Russian." in sent["input"][0]["content"]
+              and user[0] == {"type": "input_text", "text": "ctx"}
+              and user[1] == {"type": "input_image", "image_url": "data:image/jpeg;base64,QUJD"}, sent["input"])
+        fmt = sent["text"]["format"]
+        check("services: {} - a strict schema, room for the answer".format(provider),
+              fmt["type"] == "json_schema" and fmt["strict"] is True and fmt["name"] == "composition_review"
+              and fmt["schema"] == mod.REVIEW_SCHEMA and sent["max_output_tokens"] == 16000
+              and "temperature" not in sent, sorted(sent))
+    sent = json.loads(mod.review_request("k", "QUJD", "image/jpeg", "ctx", "English", "openai",
+                                         " gpt-6.2-sol ")[2].decode("utf-8"))
+    check("services: the user's own model is used", sent["model"] == "gpt-6.2-sol")
+
+    payload = json.dumps(ANSWER)
+    message = {"type": "message", "content": [{"type": "output_text", "text": payload}]}
+    answer = {"status": "completed", "output": [{"type": "reasoning", "summary": []}, message]}
+    check("services: responses - the answer is read",
+          mod.parse_review(answer, "openai")["score"] == 6 and len(mod.parse_review(answer, "xai")["issues"]) == 2)
+    refusal = {"status": "completed", "output": [
+        {"type": "message", "content": [{"type": "refusal", "refusal": "no"}]}]}
+    check("services: responses - a refusal",
+          "declined" in (raises(mod, lambda: mod.parse_review(refusal, "openai")) or ""))
+    cut = {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}, "output": []}
+    check("services: responses - a cut-off answer",
+          "cut off" in (raises(mod, lambda: mod.parse_review(cut, "openrouter")) or ""))
+    filtered = {"status": "incomplete", "incomplete_details": {"reason": "content_filter"}, "output": []}
+    check("services: responses - a filtered answer",
+          "declined" in (raises(mod, lambda: mod.parse_review(filtered, "openai")) or ""))
+    check("services: responses - an answer of another shape is an error",
+          raises(mod, lambda: mod.parse_review({"output": ["text"]}, "openai")) is not None
+          and raises(mod, lambda: mod.parse_review(api_answer(payload), "openai")) is not None)
+
+    # --- Gemini ---
+    got_url, headers, body = mod.review_request("AIzaK", "QUJD", "image/jpeg", "ctx", "Ukrainian", "gemini")
+    sent = json.loads(body.decode("utf-8"))
+    check("services: gemini - endpoint with the model and the key",
+          got_url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon"
+                     ":generateContent?key=AIzaK" and "Authorization" not in headers, got_url)
+    parts = sent["contents"][0]["parts"]
+    check("services: gemini - the text carries the instructions, the schema and the context",
+          "Write every text in Ukrainian." in parts[0]["text"] and '"additionalProperties": false' in parts[0]["text"]
+          and parts[0]["text"].endswith("ctx")
+          and parts[1] == {"inline_data": {"mime_type": "image/jpeg", "data": "QUJD"}}, parts[0]["text"][-200:])
+    check("services: gemini - JSON asked for",
+          sent["generationConfig"] == {"responseMimeType": "application/json", "maxOutputTokens": 16000})
+    fenced = {"candidates": [{"finishReason": "STOP", "content": {"parts": [
+        {"text": "thinking...", "thought": True}, {"text": "```json\n" + payload + "\n```"}]}}]}
+    check("services: gemini - the answer is read, fenced or not",
+          mod.parse_review(fenced, "gemini")["score"] == 6)
+    blocked = {"promptFeedback": {"blockReason": "SAFETY"}}
+    check("services: gemini - a blocked picture",
+          raises(mod, lambda: mod.parse_review(blocked, "gemini")) == "Review: the service blocked this picture (SAFETY).")
+    long = {"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": '{"sum'}]}}]}
+    check("services: gemini - a cut-off answer",
+          "cut off" in (raises(mod, lambda: mod.parse_review(long, "gemini")) or ""))
+    check("services: gemini - no answer at all is an error",
+          raises(mod, lambda: mod.parse_review({"candidates": []}, "gemini")) is not None)
+
+    # --- the panel ---
+    panel.set_key("sk-or-v1-abc")
+    check("panel: a pasted key picks its service and the service's model",
+          panel._provider == "openrouter" and panel._model == ""
+          and panel.review_model() == "google/gemini-3-flash-preview"
+          and "OpenRouter" in panel.key_btn.toolTip(), (panel._provider, panel.key_btn.toolTip()))
+    panel.set_key("whatever", "xai", "grok-4.7-latest")
+    check("panel: the service and the model can be given",
+          (panel._provider, panel._model, panel.review_model()) == ("xai", "grok-4.7-latest", "grok-4.7-latest")
+          and mod.load_review_account() == ("xai", "whatever", "grok-4.7-latest"), mod.load_review_account())
+    panel.set_key("other-key")
+    check("panel: a key that says nothing keeps the service and its model",
+          (panel._provider, panel._model) == ("xai", "grok-4.7-latest"))
+    panel.set_render(render)
+    panel.language_combo.setCurrentText("English")
+    check("panel: another service has reviews of its own", panel.review is None)
+    before = len(calls)
+    panel.review_btn.click()
+    check("panel: the review is asked of that service and model",
+          wait_for(lambda: panel.review is not None) and len(calls) == before + 1
+          and calls[-1][0] == "other-key" and calls[-1][5:] == ("xai", "grok-4.7-latest"), calls[-1:])
+
+    settings = QtCore.QSettings("AD Tools", os.environ["COMPOSER_SETTINGS"])
+    for name in ("review_key", "review_provider", "review_model"):
+        settings.remove(name)
+    settings.setValue("anthropic_key", "sk-ant-old")
+    check("panel: a key of the version that only knew Claude is taken over",
+          mod.load_review_account() == ("anthropic", "sk-ant-old", ""), mod.load_review_account())
+    settings.remove("anthropic_key")
+
+    # --- the dialog ---
+    dialog = mod.KeyDialog(panel, "anthropic", "", "")
+    dialog.key_edit.setText("AIzaSyExample")
+    check("dialog: a pasted key picks the service and shows its model",
+          dialog.provider() == "gemini" and "gemini-4-carbon" in dialog.model_edit.placeholderText(),
+          (dialog.provider(), dialog.model_edit.placeholderText()))
+    dialog.provider_combo.setCurrentIndex(list(mod.PROVIDER_IDS).index("openrouter"))
+    dialog._provider_picked(0)                      # as when the user opens the list and picks
+    dialog.key_edit.setText("sk-ant-other")
+    dialog.model_edit.setText(" ~anthropic/claude-opus-latest ")
+    check("dialog: a service picked by hand is not overruled by the key",
+          dialog.values() == ("sk-ant-other", "openrouter", "~anthropic/claude-opus-latest"), dialog.values())
+    check("dialog: the key is not shown", dialog.key_edit.echoMode() == QtWidgets.QLineEdit.Password)
+    dialog.adjustSize()
+    dialog.grab().save(os.path.join(OUT, "key_dialog_{}.png".format(YEAR)))
+    dialog.deleteLater()
+
+
+def review_checks(mod, panel):
+    import base64
+    import json
+
+    # --- the request ---
+    url, headers, body = mod.review_request(" key-1 ", "QUJD", "image/jpeg", "context text", "Russian")
+    sent = json.loads(body.decode("utf-8"))
+    check("request: endpoint and headers",
+          url == "https://api.anthropic.com/v1/messages" and headers["x-api-key"] == "key-1"
+          and headers["anthropic-version"] == "2026-10-21"
+          and headers["anthropic-beta"] == "server-side-fallback-2026-07-01", headers)
+    check("request: model, effort, fallback, no sampling parameters",
+          sent["model"] == "claude-opus-5-5" and sent["output_config"]["effort"] == "high"
+          and sent["fallbacks"] == "default" and "temperature" not in sent and "thinking" not in sent,
+          sorted(sent))
+    content = sent["messages"][0]["content"]
+    check("request: the picture, then the text",
+          content[0] == {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                     "data": "QUJD"}}
+          and content[1] == {"type": "text", "text": "context text"})
+    check("request: language and limit are in the system prompt",
+          "Write every text in Russian." in sent["system"] and "at most 6 issues" in sent["system"]
+          and "{" not in sent["system"])
+    schema = sent["output_config"]["format"]
+    check("request: a strict schema for the answer",
+          schema["type"] == "json_schema" and schema["schema"]["additionalProperties"] is False
+          and schema["schema"]["properties"]["issues"]["items"]["additionalProperties"] is False
+          and sorted(schema["schema"]["required"]) == sorted(schema["schema"]["properties"]))
+    context = mod.review_context(1920, 1080, ["Horizon is level"], ["Rule of thirds"])
+    check("context: size, camera and guides",
+          "1920 x 1080" in context and "- Horizon is level" in context and "Rule of thirds" in context)
+
+    # --- the answer ---
+    review = mod.parse_review(api_answer(json.dumps(ANSWER)))
+    check("answer: read", review["score"] == 6 and len(review["issues"]) == 2
+          and review["strengths"][0] == "The horizon is level" and review["crop"].startswith("A 4:5"))
+    check("answer: points are kept inside the frame",
+          (review["issues"][1]["x"], review["issues"][1]["y"]) == (0.0, 1.0))
+    many = dict(ANSWER, score=40, issues=[ANSWER["issues"][0]] * 9)
+    check("answer: score and number of issues are capped",
+          mod.parse_review(api_answer(json.dumps(many)))["score"] == 10
+          and len(mod.parse_review(api_answer(json.dumps(many)))["issues"]) == 6)
+    check("answer: a refusal is said plainly",
+          "declined" in (raises(mod, lambda: mod.parse_review(api_answer("", "refusal"))) or ""))
+    check("answer: a cut-off answer is not shown",
+          "cut off" in (raises(mod, lambda: mod.parse_review(api_answer('{"summ', "max_tokens"))) or ""))
+    check("answer: nonsense is an error",
+          raises(mod, lambda: mod.parse_review(api_answer("not json"))) is not None
+          and raises(mod, lambda: mod.parse_review(api_answer('{"summary": "x"}'))) is not None
+          and raises(mod, lambda: mod.parse_review(None)) is not None)
+    rows = mod.review_rows(review)
+    check("rows: verdict, issues, strengths, crop",
+          [r["level"] for r in rows] == ["info", "bad", "info", "ok", "ok", "info"]
+          and rows[0]["text"].startswith("6/10. ") and rows[1]["text"].startswith("1. Vase cut by the edge: ")
+          and rows[-1]["text"].startswith("Crop: "), rows)
+    check("network: no answer is an error, not a crash",
+          "no answer" in (raises(mod, lambda: mod.api_call("http://127.0.0.1:9/", {}, b"{}")) or ""))
+
+    # --- the picture ---
+    render = os.path.join(OUT, "render_{}.png".format(YEAR))
+    big = QtGui.QImage(4000, 2000, QtGui.QImage.Format_RGB32)
+    big.fill(QtGui.QColor("#7a6f63"))
+    big.save(render)
+    data, media, size = mod.encode_image(render)
+    small = QtGui.QImage.fromData(base64.b64decode(data))
+    check("picture: scaled down and sent as jpeg",
+          media == "image/jpeg" and size == (4000, 2000)
+          and (small.width(), small.height()) == (2048, 1024), (small.width(), small.height()))
+    check("picture: a file that is no picture is an error",
+          raises(mod, lambda: mod.encode_image(REPORT)) is not None)
+
+    # --- the panel: without a key ---
+    check("no key: the review tools are hidden, the rest is as before",
+          panel.review_tools.isHidden() and panel.review is None and panel.review_rows == []
+          and panel.key_btn.text().startswith("API key") and len(panel.object_hints) == 1)
+    note = panel.review_layout.itemAt(0).widget().text()
+    check("no key: says the review is optional", note.startswith("Optional: add an API key of Claude"), note)
+
+    # --- with a key: the network is stood in for, nothing is sent ---
+    calls = []
+
+    def fake(key, image_b64, media_type, context, language, provider="anthropic", model=""):
+        calls.append((key, media_type, context, language, len(image_b64), provider, model))
+        if key == "bad-key":
+            raise mod.ReviewError("Review: the API key was not accepted.")
+        return mod.parse_review(api_answer(json.dumps(ANSWER)))
+
+    mod.request_review = fake
+    panel.set_key("test-key")
+    panel.language_combo.setCurrentText("English")
+    check("key: the tools appear", not panel.review_tools.isHidden() and panel.key_btn.text() == "Key")
+    check("key: no picture, nothing to send", not panel.review_btn.isEnabled())
+    panel.set_render(render)
+    check("picture chosen: ready to review",
+          panel.review_btn.isEnabled() and panel.image_label.text() == os.path.basename(render))
+    panel.review_btn.click()
+    check("while waiting the button is off",
+          not panel.review_btn.isEnabled() and panel.review_btn.text().startswith("Reviewing"))
+    check("the review arrives", wait_for(lambda: panel.review is not None), panel.status_label.text())
+    check("the call got the key, the picture, the camera hints and the grid",
+          len(calls) == 1 and calls[0][0] == "test-key" and calls[0][1] == "image/jpeg"
+          and "4000 x 2000" in calls[0][2] and "Rule of thirds" in calls[0][2]
+          and "Lens " in calls[0][2] and calls[0][3] == "English" and calls[0][4] > 1000, calls)
+    check("the review is on show",
+          len(panel.review_rows) == 6 and panel.status_label.text() == "Review ready: 6/10"
+          and panel.review_btn.isEnabled() and panel.review_btn.text() == "Review", panel.review_rows)
+    check("its issues are pins on the viewport",
+          panel.overlay.pins == [(0.97, 0.6, 1, "high"), (0.0, 1.0, 2, "low")], panel.overlay.pins)
+    panel.pins_btn.click()
+    check("pins can be switched off", panel.overlay.pins == [] and not panel.pins_btn.isChecked())
+    panel.pins_btn.click()
+
+    image = QtGui.QImage(800, 450, QtGui.QImage.Format_RGB32)
+    image.fill(QtGui.QColor("#3c4048"))
+    painter = QtGui.QPainter(image)
+    try:
+        panel.overlay.paint(painter, (0.0, 0.0, 800.0, 450.0))
+    finally:
+        painter.end()
+    image.save(os.path.join(OUT, "pins_{}.png".format(YEAR)))
+    pin = QtGui.QColor(image.pixel(776, 263))       # inside the first pin, off its number
+    check("a pin of a serious issue is red", pin.red() > 200 and pin.green() < 110, pin.name())
+
+    panel.language_combo.setCurrentText("Russian")
+    check("another language is another review", panel.review is None and panel.overlay.pins == [])
+    panel.language_combo.setCurrentText("English")
+    check("a review already made comes back without a call",
+          panel.review is not None and len(calls) == 1)
+
+    mod, panel = open_panel()
+    pump(300)
+    mod.request_review = fake
+    check("after a restart the key, the picture and the review are there",
+          panel._key == "test-key" and panel._review_path == os.path.normpath(render)
+          and panel.review is not None and len(panel.overlay.pins) == 2 and len(calls) == 1)
+
+    # --- errors ---
+    panel.set_key("bad-key")
+    panel.language_combo.setCurrentText("German")
+    panel.review_btn.click()
+    check("a refused key is reported",
+          wait_for(lambda: panel.status_label.text() == "Review: the API key was not accepted.")
+          and panel.review is None and panel.review_btn.isEnabled(), panel.status_label.text())
+    panel.set_render(os.path.join(OUT, "gone.png"))
+    check("a picture that is gone cannot be sent", not panel.review_btn.isEnabled())
+    panel.set_key("")
+    check("removing the key switches the reviews off",
+          panel.review_tools.isHidden() and panel.review is None and panel.overlay.pins == []
+          and mod.load_text("review_key") == "")
+
+    provider_checks(mod, panel, calls, render)
+
+    # Left for the pictures: a review on show.
+    panel.set_key("test-key", "anthropic", "")
+    panel.set_render(render)
+    panel.language_combo.setCurrentText("English")
+    panel.poll()
+    return mod, panel                               # the panel was opened anew: a new module too
+
+
+def crop_checks(mod, panel):
+    x, y, w, h = mod.crop_rect(16.0 / 9.0, 1.0, 0.5)
+    check("crop: half size, still square on the frame and in its middle",
+          near(w, 0.28125) and near(h, 0.5) and near(x, (1 - w) / 2) and near(y, 0.25), (x, y, w, h))
+    check("crop: full size is the largest that fits",
+          mod.crop_rect(16.0 / 9.0, 1.0) == mod.inscribed(16.0 / 9.0, 1.0))
+    shape = mod.grid_shapes("crop", 16.0 / 9.0, crop=1.0, crop_scale=0.5)[0][0]
+    check("crop: the outline follows the size", near(shape[0][0], x) and near(shape[2][1], y + h), shape)
+    check("crop: starts at full size",
+          panel.crop_slider.value() == 100 and panel.crop_size_label.text() == "100%"
+          and near(panel.overlay.crop_scale, 1.0))
+    panel.crop_slider.setValue(55)
+    check("crop: the slider sizes the crop on the viewport",
+          near(panel.overlay.crop_scale, 0.55) and panel.crop_size_label.text() == "55%"
+          and panel.state["crop_scale"] == 55)
+    panel.set_crop("1:1")
+    panel.set_grid("crop", True)
+    panel.opacity_slider.setValue(100)
+    image = QtGui.QImage(800, 450, QtGui.QImage.Format_RGB32)
+    image.fill(QtGui.QColor("#808080"))
+    painter = QtGui.QPainter(image)
+    try:
+        panel.overlay.paint(painter, (0.0, 0.0, 800.0, 450.0))
+    finally:
+        painter.end()
+    image.save(os.path.join(OUT, "crop_{}.png".format(YEAR)))
+    # A 1:1 crop at 55% of a 450 high frame is 247.5 wide around x = 400.
+    inside = QtGui.QColor(image.pixel(300, 200)).red()      # y = 200: off the lines of thirds
+    outside = QtGui.QColor(image.pixel(250, 200)).red()
+    check("crop: what it cuts off is shaded right up to the smaller crop",
+          inside > 120 and outside < 100, (inside, outside))
+    panel.set_grid("crop", False)
+    check("crop: the size is remembered", mod.load_state()["crop_scale"] == 55)
+
+
+def language_checks(mod, panel):
+    import ast
+    import re
+
+    # --- every text of the panel has both translations ---
+    with open(SRC, "r", encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    used = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "tr" and node.args \
+                and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+            used.add(node.args[0].value)
+    for grid in mod.GRIDS:                          # passed to tr() as variables
+        used.update((grid[1], grid[4]))
+    used.update(mod.EDGES)
+    used.update(mod.FIX_LABELS.values())
+    used.update(mod.API_ERRORS.values())
+    used.update(("Level", "Correct", "Level camera", "To line", "To point", "Select"))
+    check("languages: plenty of texts found in the code", len(used) > 120, len(used))
+    for code in ("ru", "uk"):
+        table = mod.TR[code]
+        missing = sorted(used - set(table))
+        extra = sorted(set(table) - used)
+        check("languages: {} has every text".format(code), not missing, missing)
+        check("languages: {} has no text the panel does not use".format(code), not extra, extra)
+        broken = [key for key, value in table.items()
+                  if re.findall(r"\{[^}]*\}", key) != re.findall(r"\{[^}]*\}", value)
+                  or key.count("\n") != value.count("\n") or not value.strip()]
+        check("languages: {} keeps the places for the numbers and names".format(code),
+              not broken, broken)
+    check("languages: the three on offer", [c for c, _n in mod.UI_LANGUAGES] == ["en", "uk", "ru"])
+
+    # --- switching ---
+    bar = panel.titleBarWidget()
+    check("languages: the button shows the current one", bar.language_button.text() == "EN")
+    grids_on = [i[0] for i in panel.overlay.items]
+    main_window = panel.parentWidget()
+    for code, words in (("ru", ("Выключить все", "Правило третей", "Камера", "Проверить", "Разобрать")),
+                        ("uk", ("Вимкнути всі", "Правило третин", "Камера", "Перевірити", "Розібрати"))):
+        panel.set_ui_language(code)
+        pump(400)
+        panel = mod.composer
+        mod.request_review = lambda *a, **k: None
+        check("languages: {} - the panel is opened anew, once".format(code),
+              mod.LANG == code and panel.titleBarWidget().language_button.text() == code.upper()
+              and len(main_window.findChildren(QtWidgets.QDockWidget, mod.OBJECT_NAME)) == 1)
+        shown = (panel.off_btn.text(), panel.rows["thirds"]["toggle"].text(),
+                 panel.camera_label.parentWidget().findChildren(QtWidgets.QLabel, "heading")[1].text(),
+                 panel.frame_btn.text(), panel.review_btn.text())
+        check("languages: {} - buttons and headings".format(code), shown == words, shown)
+        check("languages: {} - hints of the camera".format(code),
+              panel.hints and not any(h["text"].startswith(("Horizon", "Camera", "Lens", "Verticals"))
+                                      for h in panel.hints), [h["text"] for h in panel.hints])
+        check("languages: {} - the grids stay as they were".format(code),
+              [i[0] for i in panel.overlay.items] == grids_on and panel.review is not None)
+        panel.frame_btn.click()
+        panel.resize(320, 1500)
+        pump(200)
+        pixmap = QtGui.QPixmap(panel.size())
+        panel.render(pixmap, QtCore.QPoint(0, 0))
+        pixmap.save(os.path.join(OUT, "panel_{}_{}.png".format(YEAR, code)))
+    check("languages: the review follows the panel until one is chosen",
+          mod.load_language() == "English")       # chosen by the review checks
+    panel.set_ui_language("uk")                     # the current one: nothing happens
+    pump(200)
+    check("languages: choosing the current one keeps the panel", mod.composer is panel)
+    panel.set_ui_language("en")
+    pump(400)
+    panel = mod.composer
+    check("languages: back to English",
+          mod.LANG == "en" and panel.off_btn.text() == "All off" and panel.review_btn.text() == "Review")
+    return panel
+
+
+def draw_sheet(mod, panel, name, width, height):
+    """Every grid on a tile of its own, as the overlay paints it."""
+    rt.renderWidth, rt.renderHeight = width, height
+    tile_w, tile_h = 400, int(400.0 * height / width)
+    cols = 3
+    rows = int(math.ceil(len(mod.GRIDS) / float(cols)))
+    image = QtGui.QImage(cols * (tile_w + 10) + 10, rows * (tile_h + 10) + 10,
+                         QtGui.QImage.Format_RGB32)
+    image.fill(QtGui.QColor("#15171a"))
+    painter = QtGui.QPainter(image)
+    try:
+        overlay = panel.overlay
+        for i, grid in enumerate(mod.GRIDS):
+            key, color = grid[0], grid[2]
+            frame = (10.0 + (i % cols) * (tile_w + 10), 10.0 + (i // cols) * (tile_h + 10),
+                     float(tile_w), float(tile_h))
+            painter.setOpacity(1.0)
+            painter.fillRect(QtCore.QRectF(*frame), QtGui.QColor("#3c4048"))
+            overlay.items = [(key, color, 0)]
+            overlay.paint(painter, frame)
+    finally:
+        painter.end()
+    image.save(os.path.join(OUT, name))
+    return image
+
+
+try:
+    QtCore.QSettings("AD Tools", os.environ["COMPOSER_SETTINGS"]).clear()
+    # The checks read the English texts, whatever the language of this Windows.
+    QtCore.QSettings("AD Tools", os.environ["COMPOSER_SETTINGS"]).setValue("ui_language", "en")
+    # Reviews of the tests are kept apart from the user's.
+    os.environ["COMPOSER_CACHE"] = os.path.join(OUT, "reviews_{}.json".format(YEAR))
+    if os.path.isfile(os.environ["COMPOSER_CACHE"]):
+        os.remove(os.environ["COMPOSER_CACHE"])
+    rt.resetMaxFile(rt.name("noPrompt"))
+    rt.renderWidth, rt.renderHeight = 1920, 1080
+
+    mod, panel = open_panel()
+    check("panel created", panel is not None)
+    pump(300)
+    geometry_checks(mod)
+
+    check("fit_frame: 16:9 in a 1000 x 1000 viewport",
+          mod.fit_frame(1000, 1000) == (0.0, 218.75, 1000.0, 562.5), mod.fit_frame(1000, 1000))
+    check("starts with no grid", panel.overlay.items == [] and not panel.overlay.isVisible())
+    check("one row for every grid", sorted(panel.rows) == sorted(mod.GRID_KEYS))
+
+    # --- switching grids ---
+    panel.rows["thirds"]["toggle"].click()
+    pump(200)
+    check("click puts the grid on", [i[0] for i in panel.overlay.items] == ["thirds"],
+          panel.overlay.items)
+    check("safe frame switched on", bool(rt.displaySafeFrames))
+    check("status counts the grids", panel.status_label.text().startswith("1 grid"))
+    panel.set_grid("spiral", True)
+    check("grids keep the order of the list",
+          [i[0] for i in panel.overlay.items] == ["thirds", "spiral"])
+    check("button follows set_grid", panel.rows["spiral"]["toggle"].isChecked())
+
+    seen = []
+    for _ in range(4):
+        panel.rows["spiral"]["flip"].click()
+        seen.append(panel.state["grids"]["spiral"]["variant"])
+    check("flip goes round the four orientations", seen == [1, 2, 3, 0], seen)
+    panel.rows["triangle"]["flip"].click()
+    check("triangle has two", panel.state["grids"]["triangle"]["variant"] == 1)
+    check("grids without orientations have no flip button", panel.rows["thirds"]["flip"] is None)
+
+    panel.set_color("thirds", "#ff0000")
+    check("colour reaches the overlay", panel.overlay.items[0][1] == "#ff0000")
+    panel.set_divs(2, 7)
+    check("divisions reach the overlay", panel.overlay.divs == (2, 7), panel.overlay.divs)
+    panel.set_crop("16:9")
+    check("crop reaches the overlay", near(panel.overlay.crop, 16.0 / 9.0))
+    panel.opacity_slider.setValue(50)
+    panel.width_slider.setValue(3)
+    check("opacity and width reach the overlay",
+          near(panel.overlay.opacity, 0.5) and near(panel.overlay.line_width, 3.0))
+
+    # --- what the overlay paints ---
+    image = QtGui.QImage(800, 450, QtGui.QImage.Format_RGB32)
+    image.fill(QtGui.QColor("#000000"))
+    painter = QtGui.QPainter(image)
+    try:
+        panel.overlay.opacity = 1.0
+        panel.overlay.paint(painter, (0.0, 0.0, 800.0, 450.0))
+    finally:
+        painter.end()
+    pixel = QtGui.QColor(image.pixel(267, 40))      # on the first vertical third
+    check("thirds painted in the chosen colour",
+          pixel.red() > 150 and pixel.green() < 60, pixel.name())
+    check("nothing painted away from the lines",
+          QtGui.QColor(image.pixel(200, 40)).name() == "#000000")
+
+    # --- kept between sessions ---
+    mod, panel = open_panel()
+    pump(300)
+    main_window = panel.parentWidget()
+    check("one panel after a second start",
+          len(main_window.findChildren(QtWidgets.QDockWidget, mod.OBJECT_NAME)) == 1)
+    check("grids are remembered",
+          [i[0] for i in panel.overlay.items] == ["thirds", "spiral"], panel.overlay.items)
+    check("settings are remembered",
+          panel.state["grids"]["thirds"]["color"] == "#ff0000" and panel.state["divs"] == [2, 7]
+          and panel.state["crop"] == "16:9" and panel.state["opacity"] == 50
+          and panel.state["width"] == 3 and panel.state["grids"]["triangle"]["variant"] == 1
+          and panel.crop_combo.currentText() == "16:9" and panel.div_spins[1].value() == 7)
+
+    QtCore.QSettings("AD Tools", os.environ["COMPOSER_SETTINGS"]).setValue("state", "{broken")
+    check("damaged settings fall back to the defaults", mod.load_state() == mod.default_state())
+
+    camera_checks(mod, panel)
+    object_checks(mod, panel)
+    frame_checks(mod, panel)
+    mod, panel = review_checks(mod, panel)
+    crop_checks(mod, panel)
+    panel = language_checks(mod, panel)
+    main_window = panel.parentWidget()
+    panel.resize(320, 1500)
+    pump(200)
+
+    # --- pictures ---
+    panel.opacity_slider.setValue(100)
+    panel.width_slider.setValue(1)
+    panel.set_color("thirds", "#ffd60a")
+    for mode in ("dark", "light"):
+        panel._theme_mode = mode
+        panel.apply_theme()
+        pump(200)
+        pixmap = QtGui.QPixmap(panel.size())
+        panel.render(pixmap, QtCore.QPoint(0, 0))
+        pixmap.save(os.path.join(OUT, "panel_{}_{}.png".format(YEAR, mode)))
+    panel.overlay.line_width = 1.5
+    draw_sheet(mod, panel, "grids_{}_landscape.png".format(YEAR), 1920, 1080)
+    draw_sheet(mod, panel, "grids_{}_portrait.png".format(YEAR), 1080, 1350)
+
+    # --- collapse, all off, close ---
+    height = panel.height()
+    panel.toggle_collapsed()
+    pump(100)
+    check("collapses to the title bar", panel.height() <= 40, panel.height())
+    panel.toggle_collapsed()
+    pump(100)
+    check("expands back", panel.height() == height, (panel.height(), height))
+
+    panel.off_btn.click()
+    pump(100)
+    check("all off clears the viewport",
+          panel.overlay.items == [] and not panel.overlay.isVisible()
+          and not any(panel.rows[k]["toggle"].isChecked() for k in mod.GRID_KEYS))
+    panel.set_grid("cross", True)
+    panel.close()
+    pump(300)
+    check("closing removes the overlay",
+          main_window.findChildren(QtWidgets.QWidget, mod.OVERLAY_NAME) == [])
+    check("the grid is still on for the next start",
+          mod.load_state()["grids"]["cross"]["on"] is True)
+except Exception:
+    failed.append("exception")
+    log(traceback.format_exc())
+log("RESULT: PASSED" if not failed else "RESULT: FAILED ({})".format(", ".join(failed)))
+report.close()

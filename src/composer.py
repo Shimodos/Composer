@@ -1,0 +1,3434 @@
+"""
+Composer for 3ds Max  (a0.007)
+
+Floating Qt panel that helps to compose a shot:
+  - composition grids drawn over the viewport inside the render frame
+    (rule of thirds, golden ratio, diagonals, golden triangle, golden spiral,
+    dynamic symmetry, centre cross, custom divisions, crop to another format)
+  - hints from the camera the viewport looks through: tilted horizon,
+    converging verticals, lens, height -- with buttons that fix them (undoable)
+  - hints for the selected objects: how far each is from the nearest line
+    and power point of the grids on show, in scene units, with buttons that
+    move it there along the floor (undoable) and marks on the viewport
+  - optional, with the user's own API key of Claude, ChatGPT, Gemini, Grok
+    or OpenRouter: a deep review of a finished render -- a score, what works,
+    what to change and where, with numbered pins over the viewport.
+    Everything else works without a key.
+  - a check of the frame as a whole, on demand: objects its edges cut or
+    touch, and how the objects weigh left against right
+  - follows the 3ds Max UI theme (dark / light)
+  - interface in English, Ukrainian or Russian (button in the title bar)
+
+Works with PySide2 (3ds Max 2021 - 2024) and PySide6 (3ds Max 2025+).
+"""
+
+# python.ExecuteFile runs every script in the one shared __main__ namespace.
+# Another AD Tools panel started later would replace this panel's functions
+# under it. So when run that way this file loads itself again as a module of
+# its own and hands __main__ back as it found it -- see the end of the file
+# (same as Backdrop and Layer Manager).
+_SHARED = dict(globals()) if __name__ == "__main__" else None
+MODULE_NAME = "adtools_composer"
+
+import datetime
+import hashlib
+import json
+import math
+import os
+import threading
+
+try:                                     # 3ds Max 2025+
+    from PySide6 import QtCore, QtGui, QtWidgets, QtSvg
+except ImportError:                         # 3ds Max 2021 - 2024
+    from PySide2 import QtCore, QtGui, QtWidgets, QtSvg
+
+import pymxs
+import qtmax
+from pymxs import runtime as rt
+
+VERSION = "a0.007"
+# Render review: one call of the Claude Messages API (platform.claude.com/docs).
+# 3ds Max ships no Anthropic SDK and the panel is one file, so it is plain HTTPS.
+API_URL = "https://api.anthropic.com/v1/messages"
+API_VERSION = "2026-10-21"
+REVIEW_MODEL = "claude-opus-5-5"
+# If the model declines a picture, the API re-runs the request on another one.
+FALLBACK_BETA = "server-side-fallback-2026-07-01"
+# The services a review can be asked of: id, name, default model, endpoint,
+# and how its API keys begin (only to pick the service when a key is pasted;
+# the user can always choose another). Request and answer shapes are in
+# review_request() / review_text(), each from the service's own documentation
+# (read 2026-11-30): Anthropic Messages API; OpenAI, xAI and OpenRouter all
+# speak the Responses API; Gemini's generateContent.
+PROVIDERS = (
+    ("anthropic", "Anthropic Claude", REVIEW_MODEL, API_URL, ("sk-ant-",)),
+    ("openai", "OpenAI ChatGPT", "gpt-6.2-astra", "https://api.openai.com/v1/responses",
+     ("sk-proj-", "sk-")),
+    ("gemini", "Google Gemini", "gemini-4-carbon",
+     "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+     ("AIza",)),
+    ("xai", "xAI Grok", "grok-4.7", "https://api.x.ai/v1/responses", ("xai-",)),
+    ("openrouter", "OpenRouter", "google/gemini-3-flash-preview",
+     "https://openrouter.ai/api/v1/responses", ("sk-or-",)),
+)
+PROVIDER_IDS = tuple(p[0] for p in PROVIDERS)
+REVIEW_MAX_EDGE = 2048                     # the render is scaled down to this before sending
+REVIEW_TIMEOUT = 240                        # seconds
+MAX_ISSUES = 6
+LANGUAGES = ("English", "Russian", "Ukrainian", "German", "French", "Spanish")
+IMAGE_FILTER = "Images (*.jpg *.jpeg *.png *.tif *.tiff *.bmp *.tga)"
+CROP_MIN = 20                               # the crop can shrink to this share of its size, %
+MAX_SUBJECTS = 4                            # objects hinted at once
+ON_LINE = 0.004                             # share of the frame still taken as "on the line"
+MARK_COLOR = "#2cc6ea"
+OBJECT_NAME = "ADToolsComposer"
+OVERLAY_NAME = "ADToolsComposerOverlay"
+FOLLOW_INTERVAL_MS = 150
+CAMERA_POLL_MS = 500                        # 3ds Max has no cheap "camera changed" event
+LEVEL_EPS = 0.05                            # degrees still taken as level
+DELIBERATE_PITCH = 15.0                     # looking further up or down is a chosen angle
+# "Correct the verticals automatically" switch of a camera, by class:
+# CoronaCam / Physical (showProperties in 3ds Max 2024 and 2026).
+AUTO_TILT_PROPS = ("autoVerticalTilt", "auto_vertical_tilt_correction")
+
+Qt = QtCore.Qt
+PHI = (1.0 + math.sqrt(5.0)) / 2.0          # 1.618...
+
+# key, title, default colour, number of variants (flips), tooltip
+GRIDS = (
+    ("thirds", "Rule of thirds", "#ffd60a", 1, "Two lines each way at 1/3 and 2/3"),
+    ("phi", "Golden ratio", "#ff8a1f", 1, "Two lines each way at 0.382 and 0.618"),
+    ("diagonals", "Diagonals", "#ff453a", 1, "Corner to corner"),
+    ("triangle", "Golden triangle", "#30d5a8", 2,
+     "A diagonal with perpendiculars from the other two corners"),
+    ("spiral", "Golden spiral", "#ffffff", 4,
+     "Spiral of the golden rectangle, kept in proportion inside the frame"),
+    ("dynamic", "Dynamic symmetry", "#bf7bff", 1,
+     "Both diagonals with their reciprocals"),
+    ("cross", "Center cross", "#4da3ff", 1, "The middle of the frame"),
+    ("custom", "Custom grid", "#34d058", 1, "Your own number of divisions"),
+    ("crop", "Crop", "#e7e9ec", 1, "How the frame crops to another format"),
+)
+GRID_KEYS = tuple(g[0] for g in GRIDS)
+CROPS = (("1:1", 1.0), ("4:5", 0.8), ("5:4", 1.25), ("3:2", 1.5), ("2:3", 2.0 / 3.0),
+         ("16:9", 16.0 / 9.0), ("9:16", 9.0 / 16.0), ("2.39:1", 2.39))
+
+
+# ---------------------------------------------------------------------------
+# Interface languages. English is the text in the code; tr() looks the other
+# two up by it. Every text is made when the panel is built, so switching the
+# language opens the panel anew (see set_ui_language).
+# ---------------------------------------------------------------------------
+UI_LANGUAGES = (("en", "English"), ("uk", "Українська"), ("ru", "Русский"))
+LANG = "en"
+
+TR = {
+    "ru": {
+        # grids
+        "Rule of thirds": "Правило третей",
+        "Golden ratio": "Золотое сечение",
+        "Diagonals": "Диагонали",
+        "Golden triangle": "Золотой треугольник",
+        "Golden spiral": "Золотая спираль",
+        "Dynamic symmetry": "Динамическая симметрия",
+        "Center cross": "Центральный крест",
+        "Custom grid": "Своя сетка",
+        "Crop": "Кроп",
+        "Two lines each way at 1/3 and 2/3": "По две линии на 1/3 и 2/3",
+        "Two lines each way at 0.382 and 0.618": "По две линии на 0.382 и 0.618",
+        "Corner to corner": "Из угла в угол",
+        "A diagonal with perpendiculars from the other two corners":
+            "Диагональ и перпендикуляры к ней из двух других углов",
+        "Spiral of the golden rectangle, kept in proportion inside the frame":
+            "Спираль золотого прямоугольника, вписана в кадр без искажений",
+        "Both diagonals with their reciprocals": "Обе диагонали и перпендикуляры к ним из углов",
+        "The middle of the frame": "Середина кадра",
+        "Your own number of divisions": "Своё число делений",
+        "How the frame crops to another format": "Как кадр обрежется под другой формат",
+        "Grids": "Сетки",
+        "All off": "Выключить все",
+        "Take every grid off the viewport": "Убрать все сетки с вьюпорта",
+        "Opacity": "Прозрачность",
+        "Line": "Линия",
+        "Colour of the lines": "Цвет линий",
+        "Flip": "Перевернуть",
+        "Format the frame is cropped to": "Формат, под который обрезается кадр",
+        "Lines across the width": "Линий по ширине",
+        "Lines across the height": "Линий по высоте",
+        "Size": "Размер",
+        "Size of the crop: make it smaller to see how the shot could be cropped in":
+            "Размер кропа: уменьши, чтобы увидеть, как можно подрезать кадр",
+        "Grids on the viewport: {}": "Сеток на вьюпорте: {}",
+        "Pick a grid to draw it over the viewport": "Выбери сетку — она появится поверх вьюпорта",
+        # title bar
+        "Interface language": "Язык интерфейса",
+        "Close": "Закрыть",
+        "Switch to the light theme": "Светлая тема",
+        "Switch to the dark theme": "Тёмная тема",
+        "Expand panel": "Развернуть панель",
+        "Collapse panel": "Свернуть панель",
+        # camera
+        "Camera": "Камера",
+        "Look through a camera to get hints for it":
+            "Посмотри через камеру, чтобы получить подсказки по ней",
+        "left": "влево", "right": "вправо", "up": "вверх", "down": "вниз",
+        "Horizon is level": "Горизонт ровный",
+        "Horizon is tilted {:.1f}°: the camera leans to the {}":
+            "Горизонт завален на {:.1f}°: камера наклонена {}",
+        "Verticals are parallel": "Вертикали параллельны",
+        "Verticals are corrected in the camera (it looks {:.1f}° {})":
+            "Вертикали исправлены в камере (она смотрит на {:.1f}° {})",
+        "Camera looks {:.1f}° {}: verticals converge":
+            "Камера смотрит на {:.1f}° {}: вертикали сходятся",
+        "Camera looks {:.0f}° {}: a chosen angle, verticals converge":
+            "Камера смотрит на {:.0f}° {}: это выбранный ракурс, вертикали сходятся",
+        "Very wide lens ({:.0f} mm): things near the edges stretch":
+            "Очень широкий объектив ({:.0f} мм): у краёв всё растягивается",
+        "Wide lens ({:.0f} mm): keep objects away from the edges":
+            "Широкий объектив ({:.0f} мм): держи предметы подальше от краёв",
+        "Lens {:.0f} mm": "Объектив {:.0f} мм",
+        ", a low point of view": ", низкая точка съёмки",
+        ", a high point of view": ", высокая точка съёмки",
+        "Camera is {:.2f} m above the scene zero{}": "Камера на {:.2f} м выше нуля сцены{}",
+        "Level": "Выровнять", "Correct": "Исправить", "Level camera": "Выровнять камеру",
+        "level the horizon": "выровнять горизонт",
+        "level the camera": "выровнять камеру",
+        "correct the verticals": "исправить вертикали",
+        "{} (Ctrl+Z takes it back)": "{} (Ctrl+Z вернёт как было)",
+        "Nothing to fix here": "Здесь нечего исправлять",
+        "Done: {}. Ctrl+Z takes it back": "Сделано: {}. Ctrl+Z вернёт как было",
+        "Could not {}: {}": "Не удалось {}: {}",
+        # selected objects
+        "Selected objects": "Выделенные объекты",
+        "further": "дальше", "closer": "ближе",
+        "{} sits on a power point": "{} стоит в сильной точке",
+        "sits on a line": "стоит на линии",
+        "cannot reach the nearest line along the floor":
+            "по полу до ближайшей линии не дойти",
+        "to the nearest line: {}": "до ближайшей линии: {}",
+        "cannot reach the nearest power point along the floor":
+            "по полу до ближайшей сильной точки не дойти",
+        "to the power point: {}": "до сильной точки: {}",
+        "{} is behind the camera": "{} позади камеры",
+        "To line": "К линии", "To point": "В точку",
+        "Move it along the floor (Ctrl+Z takes it back)":
+            "Передвинуть по полу (Ctrl+Z вернёт как было)",
+        "Turn a grid on to see where things belong on it":
+            "Включи сетку, чтобы увидеть, куда ставить предметы",
+        "Make the camera view the active one to place objects":
+            "Сделай вид из камеры активным, чтобы расставлять предметы",
+        "This grid has no lines or points to put things on":
+            "У этой сетки нет линий и точек для расстановки",
+        "Select an object to see where it sits on the grid":
+            "Выдели объект, чтобы увидеть, как он стоит на сетке",
+        "Select up to {} objects": "Выдели не больше {} объектов",
+        "Nothing to move here": "Здесь нечего двигать",
+        "Moved {}. Ctrl+Z takes it back": "Передвинут {}. Ctrl+Z вернёт как было",
+        "Could not move it: {}": "Не удалось передвинуть: {}",
+        # whole frame
+        "Whole frame": "Кадр целиком",
+        "Check": "Проверить",
+        "Look through the scene for objects the frame cuts or touches,\n"
+        "and at how they weigh left against right":
+            "Найти в сцене объекты, которые кадр режет или задевает,\n"
+            "и оценить баланс левой и правой части",
+        "Press Check to see what the frame cuts and how it is balanced":
+            "Нажми «Проверить», чтобы увидеть, что режет край кадра и как он уравновешен",
+        "the left edge": "левый край", "the top edge": "верхний край",
+        "the right edge": "правый край", "the bottom edge": "нижний край",
+        "{} barely shows at {}: take it out or bring it in":
+            "{} едва виден ({}): убери из кадра или введи целиком",
+        "{} is cut by {}, {:.0f}% of it is outside": "{}: режет {}, {:.0f}% за кадром",
+        "{} touches {}: give it some air": "{} задевает {}: дай ему воздуха",
+        "and {} more at the edges": "и ещё {} у краёв",
+        "Nothing is cut by the edges of the frame or touches them":
+            "Края кадра ничего не режут и не задевают",
+        "The frame leans to the {}: {:.0f}% of what is in view sits there "
+        "(by the boxes of the objects)":
+            "Кадр перевешивает {}: там {:.0f}% того, что в кадре (по габаритам объектов)",
+        "Left and right are in balance: {:.0f} / {:.0f}":
+            "Лево и право уравновешены: {:.0f} / {:.0f}",
+        "Select": "Выделить",
+        "Select this object in the scene": "Выделить этот объект в сцене",
+        "Make the camera view the active one to check the frame":
+            "Сделай вид из камеры активным, чтобы проверить кадр",
+        "No objects in view": "В кадре нет объектов",
+        "Frame checked: {} objects in view": "Кадр проверен, объектов в кадре: {}",
+        "Could not check the frame: {}": "Не удалось проверить кадр: {}",
+        "That object is gone, check again": "Этого объекта уже нет, проверь заново",
+        "Selected {}": "Выделен {}",
+        "Could not select it: {}": "Не удалось выделить: {}",
+        # render review
+        "Render review": "Разбор рендера",
+        "API key…": "API-ключ…",
+        "Key": "Ключ",
+        "Choose…": "Выбрать…",
+        "Pick the rendered picture to review": "Выбрать отрендеренную картинку для разбора",
+        "Review": "Разобрать",
+        "Reviewing…": "Разбираю…",
+        "Send this picture to the AI service for a review of its composition.\n"
+        "It is billed to your API key; a review already made is shown again for free.":
+            "Отправить картинку в ИИ-сервис на разбор композиции.\n"
+            "Оплачивается с твоего API-ключа; готовый разбор показывается снова бесплатно.",
+        "Language of the review": "Язык разбора",
+        "Pins": "Метки",
+        "Show the issues of the review as numbered pins over the viewport":
+            "Показывать замечания разбора нумерованными метками на вьюпорте",
+        "AI for render reviews": "ИИ для разбора рендеров",
+        "Paste the key: the service is recognised by it. "
+        "Leave the key empty to switch the reviews off.":
+            "Вставь ключ — сервис определится по нему. "
+            "Оставь ключ пустым, чтобы выключить разбор.",
+        "API key": "API-ключ",
+        "Service": "Сервис",
+        "Model": "Модель",
+        "Leave empty for the default: {}": "Пусто — модель по умолчанию: {}",
+        "OK": "ОК",
+        "Cancel": "Отмена",
+        "API key saved": "API-ключ сохранён",
+        "API key removed": "API-ключ удалён",
+        "Render to review": "Рендер для разбора",
+        "Enter an API key to switch render reviews on":
+            "Введи API-ключ, чтобы включить разбор рендеров",
+        "Change or remove the API key": "Изменить или удалить API-ключ",
+        "No picture chosen": "Картинка не выбрана",
+        "Optional: add an API key of Claude, ChatGPT, Gemini, Grok or OpenRouter and a "
+        "finished render gets a deep review of its composition here. Everything above works "
+        "without it.":
+            "По желанию: добавь API-ключ Claude, ChatGPT, Gemini, Grok или OpenRouter, и "
+            "готовый рендер получит здесь глубокий разбор композиции. Всё, что выше, "
+            "работает и без него.",
+        "Reviewing the picture, this can take a minute…":
+            "Разбираю картинку, это может занять минуту…",
+        "Choose a rendered picture to review": "Выбери отрендеренную картинку для разбора",
+        "Press Review to send this picture": "Нажми «Разобрать», чтобы отправить картинку",
+        "Picture sent for review": "Картинка отправлена на разбор",
+        "Review ready: {}/10": "Разбор готов: {}/10",
+        "Crop: ": "Кроп: ",
+        "Review: the answer could not be read.": "Разбор: ответ не удалось прочитать.",
+        "Review: the model declined to review this picture.":
+            "Разбор: модель отказалась разбирать эту картинку.",
+        "Review: the answer was cut off, try again.": "Разбор: ответ оборвался, попробуй ещё раз.",
+        "Review: this file cannot be read as a picture (save the render as JPG or PNG).":
+            "Разбор: файл не читается как картинка (сохрани рендер в JPG или PNG).",
+        "Review: the picture could not be prepared.": "Разбор: не удалось подготовить картинку.",
+        "Review: the API key was not accepted.": "Разбор: API-ключ не принят.",
+        "Review: no credit left on this API key.": "Разбор: на этом API-ключе кончились средства.",
+        "Review: the service blocked this picture ({}).":
+            "Разбор: сервис заблокировал эту картинку ({}).",
+        "Review: this API key may not use the model.":
+            "Разбор: этому API-ключу модель недоступна.",
+        "Review: the picture is too large to send.": "Разбор: картинка слишком большая.",
+        "Review: too many requests or no credit left, try again later.":
+            "Разбор: слишком много запросов или кончились средства, попробуй позже.",
+        "Review: the service is overloaded, try again in a minute.":
+            "Разбор: сервис перегружен, попробуй через минуту.",
+        "Review: the service failed ({}), try again.": "Разбор: сбой сервиса ({}), попробуй ещё раз.",
+        "Review: error {}. {}": "Разбор: ошибка {}. {}",
+        "Review: no answer ({}).": "Разбор: нет ответа ({}).",
+        "Review: the picture is not there any more.": "Разбор: картинки больше нет на месте.",
+        "Review: no answer.": "Разбор: нет ответа.",
+    },
+    "uk": {
+        # grids
+        "Rule of thirds": "Правило третин",
+        "Golden ratio": "Золотий перетин",
+        "Diagonals": "Діагоналі",
+        "Golden triangle": "Золотий трикутник",
+        "Golden spiral": "Золота спіраль",
+        "Dynamic symmetry": "Динамічна симетрія",
+        "Center cross": "Центральний хрест",
+        "Custom grid": "Власна сітка",
+        "Crop": "Кроп",
+        "Two lines each way at 1/3 and 2/3": "По дві лінії на 1/3 і 2/3",
+        "Two lines each way at 0.382 and 0.618": "По дві лінії на 0.382 і 0.618",
+        "Corner to corner": "З кута в кут",
+        "A diagonal with perpendiculars from the other two corners":
+            "Діагональ і перпендикуляри до неї з двох інших кутів",
+        "Spiral of the golden rectangle, kept in proportion inside the frame":
+            "Спіраль золотого прямокутника, вписана в кадр без спотворень",
+        "Both diagonals with their reciprocals": "Обидві діагоналі та перпендикуляри до них із кутів",
+        "The middle of the frame": "Середина кадру",
+        "Your own number of divisions": "Власна кількість поділок",
+        "How the frame crops to another format": "Як кадр обріжеться під інший формат",
+        "Grids": "Сітки",
+        "All off": "Вимкнути всі",
+        "Take every grid off the viewport": "Прибрати всі сітки з в'юпорта",
+        "Opacity": "Прозорість",
+        "Line": "Лінія",
+        "Colour of the lines": "Колір ліній",
+        "Flip": "Перевернути",
+        "Format the frame is cropped to": "Формат, під який обрізається кадр",
+        "Lines across the width": "Ліній по ширині",
+        "Lines across the height": "Ліній по висоті",
+        "Size": "Розмір",
+        "Size of the crop: make it smaller to see how the shot could be cropped in":
+            "Розмір кропа: зменш, щоб побачити, як можна підрізати кадр",
+        "Grids on the viewport: {}": "Сіток на в'юпорті: {}",
+        "Pick a grid to draw it over the viewport": "Обери сітку — вона з'явиться поверх в'юпорта",
+        # title bar
+        "Interface language": "Мова інтерфейсу",
+        "Close": "Закрити",
+        "Switch to the light theme": "Світла тема",
+        "Switch to the dark theme": "Темна тема",
+        "Expand panel": "Розгорнути панель",
+        "Collapse panel": "Згорнути панель",
+        # camera
+        "Camera": "Камера",
+        "Look through a camera to get hints for it":
+            "Подивись через камеру, щоб отримати підказки щодо неї",
+        "left": "вліво", "right": "вправо", "up": "вгору", "down": "вниз",
+        "Horizon is level": "Горизонт рівний",
+        "Horizon is tilted {:.1f}°: the camera leans to the {}":
+            "Горизонт завалений на {:.1f}°: камера нахилена {}",
+        "Verticals are parallel": "Вертикалі паралельні",
+        "Verticals are corrected in the camera (it looks {:.1f}° {})":
+            "Вертикалі виправлені в камері (вона дивиться на {:.1f}° {})",
+        "Camera looks {:.1f}° {}: verticals converge":
+            "Камера дивиться на {:.1f}° {}: вертикалі сходяться",
+        "Camera looks {:.0f}° {}: a chosen angle, verticals converge":
+            "Камера дивиться на {:.0f}° {}: це обраний ракурс, вертикалі сходяться",
+        "Very wide lens ({:.0f} mm): things near the edges stretch":
+            "Дуже широкий об'єктив ({:.0f} мм): біля країв усе розтягується",
+        "Wide lens ({:.0f} mm): keep objects away from the edges":
+            "Широкий об'єктив ({:.0f} мм): тримай предмети далі від країв",
+        "Lens {:.0f} mm": "Об'єктив {:.0f} мм",
+        ", a low point of view": ", низька точка зйомки",
+        ", a high point of view": ", висока точка зйомки",
+        "Camera is {:.2f} m above the scene zero{}": "Камера на {:.2f} м вище нуля сцени{}",
+        "Level": "Вирівняти", "Correct": "Виправити", "Level camera": "Вирівняти камеру",
+        "level the horizon": "вирівняти горизонт",
+        "level the camera": "вирівняти камеру",
+        "correct the verticals": "виправити вертикалі",
+        "{} (Ctrl+Z takes it back)": "{} (Ctrl+Z поверне як було)",
+        "Nothing to fix here": "Тут нічого виправляти",
+        "Done: {}. Ctrl+Z takes it back": "Зроблено: {}. Ctrl+Z поверне як було",
+        "Could not {}: {}": "Не вдалося {}: {}",
+        # selected objects
+        "Selected objects": "Виділені об'єкти",
+        "further": "далі", "closer": "ближче",
+        "{} sits on a power point": "{} стоїть у сильній точці",
+        "sits on a line": "стоїть на лінії",
+        "cannot reach the nearest line along the floor":
+            "по підлозі до найближчої лінії не дійти",
+        "to the nearest line: {}": "до найближчої лінії: {}",
+        "cannot reach the nearest power point along the floor":
+            "по підлозі до найближчої сильної точки не дійти",
+        "to the power point: {}": "до сильної точки: {}",
+        "{} is behind the camera": "{} позаду камери",
+        "To line": "До лінії", "To point": "У точку",
+        "Move it along the floor (Ctrl+Z takes it back)":
+            "Пересунути по підлозі (Ctrl+Z поверне як було)",
+        "Turn a grid on to see where things belong on it":
+            "Увімкни сітку, щоб побачити, куди ставити предмети",
+        "Make the camera view the active one to place objects":
+            "Зроби вид із камери активним, щоб розставляти предмети",
+        "This grid has no lines or points to put things on":
+            "У цієї сітки немає ліній і точок для розстановки",
+        "Select an object to see where it sits on the grid":
+            "Виділи об'єкт, щоб побачити, як він стоїть на сітці",
+        "Select up to {} objects": "Виділи не більше {} об'єктів",
+        "Nothing to move here": "Тут нічого пересувати",
+        "Moved {}. Ctrl+Z takes it back": "Пересунуто {}. Ctrl+Z поверне як було",
+        "Could not move it: {}": "Не вдалося пересунути: {}",
+        # whole frame
+        "Whole frame": "Кадр загалом",
+        "Check": "Перевірити",
+        "Look through the scene for objects the frame cuts or touches,\n"
+        "and at how they weigh left against right":
+            "Знайти у сцені об'єкти, які кадр ріже або зачіпає,\n"
+            "і оцінити баланс лівої та правої частини",
+        "Press Check to see what the frame cuts and how it is balanced":
+            "Натисни «Перевірити», щоб побачити, що ріже край кадру і як він урівноважений",
+        "the left edge": "лівий край", "the top edge": "верхній край",
+        "the right edge": "правий край", "the bottom edge": "нижній край",
+        "{} barely shows at {}: take it out or bring it in":
+            "{} ледь видно ({}): прибери з кадру або введи повністю",
+        "{} is cut by {}, {:.0f}% of it is outside": "{}: ріже {}, {:.0f}% за кадром",
+        "{} touches {}: give it some air": "{} зачіпає {}: дай йому повітря",
+        "and {} more at the edges": "і ще {} біля країв",
+        "Nothing is cut by the edges of the frame or touches them":
+            "Краї кадру нічого не ріжуть і не зачіпають",
+        "The frame leans to the {}: {:.0f}% of what is in view sits there "
+        "(by the boxes of the objects)":
+            "Кадр переважує {}: там {:.0f}% того, що в кадрі (за габаритами об'єктів)",
+        "Left and right are in balance: {:.0f} / {:.0f}":
+            "Ліва і права частини врівноважені: {:.0f} / {:.0f}",
+        "Select": "Виділити",
+        "Select this object in the scene": "Виділити цей об'єкт у сцені",
+        "Make the camera view the active one to check the frame":
+            "Зроби вид із камери активним, щоб перевірити кадр",
+        "No objects in view": "У кадрі немає об'єктів",
+        "Frame checked: {} objects in view": "Кадр перевірено, об'єктів у кадрі: {}",
+        "Could not check the frame: {}": "Не вдалося перевірити кадр: {}",
+        "That object is gone, check again": "Цього об'єкта вже немає, перевір ще раз",
+        "Selected {}": "Виділено {}",
+        "Could not select it: {}": "Не вдалося виділити: {}",
+        # render review
+        "Render review": "Розбір рендера",
+        "API key…": "API-ключ…",
+        "Key": "Ключ",
+        "Choose…": "Обрати…",
+        "Pick the rendered picture to review": "Обрати відрендерену картинку для розбору",
+        "Review": "Розібрати",
+        "Reviewing…": "Розбираю…",
+        "Send this picture to the AI service for a review of its composition.\n"
+        "It is billed to your API key; a review already made is shown again for free.":
+            "Надіслати картинку в ШІ-сервіс на розбір композиції.\n"
+            "Оплачується з твого API-ключа; готовий розбір показується знову безкоштовно.",
+        "Language of the review": "Мова розбору",
+        "Pins": "Мітки",
+        "Show the issues of the review as numbered pins over the viewport":
+            "Показувати зауваження розбору нумерованими мітками на в'юпорті",
+        "AI for render reviews": "ШІ для розбору рендерів",
+        "Paste the key: the service is recognised by it. "
+        "Leave the key empty to switch the reviews off.":
+            "Встав ключ — сервіс визначиться за ним. "
+            "Залиш ключ порожнім, щоб вимкнути розбір.",
+        "API key": "API-ключ",
+        "Service": "Сервіс",
+        "Model": "Модель",
+        "Leave empty for the default: {}": "Порожньо — типова модель: {}",
+        "OK": "ОК",
+        "Cancel": "Скасувати",
+        "API key saved": "API-ключ збережено",
+        "API key removed": "API-ключ видалено",
+        "Render to review": "Рендер для розбору",
+        "Enter an API key to switch render reviews on":
+            "Введи API-ключ, щоб увімкнути розбір рендерів",
+        "Change or remove the API key": "Змінити або видалити API-ключ",
+        "No picture chosen": "Картинку не обрано",
+        "Optional: add an API key of Claude, ChatGPT, Gemini, Grok or OpenRouter and a "
+        "finished render gets a deep review of its composition here. Everything above works "
+        "without it.":
+            "За бажанням: додай API-ключ Claude, ChatGPT, Gemini, Grok або OpenRouter, і "
+            "готовий рендер отримає тут глибокий розбір композиції. Усе, що вище, "
+            "працює й без нього.",
+        "Reviewing the picture, this can take a minute…":
+            "Розбираю картинку, це може зайняти хвилину…",
+        "Choose a rendered picture to review": "Обери відрендерену картинку для розбору",
+        "Press Review to send this picture": "Натисни «Розібрати», щоб надіслати картинку",
+        "Picture sent for review": "Картинку надіслано на розбір",
+        "Review ready: {}/10": "Розбір готовий: {}/10",
+        "Crop: ": "Кроп: ",
+        "Review: the answer could not be read.": "Розбір: відповідь не вдалося прочитати.",
+        "Review: the model declined to review this picture.":
+            "Розбір: модель відмовилася розбирати цю картинку.",
+        "Review: the answer was cut off, try again.": "Розбір: відповідь обірвалася, спробуй ще раз.",
+        "Review: this file cannot be read as a picture (save the render as JPG or PNG).":
+            "Розбір: файл не читається як картинка (збережи рендер у JPG або PNG).",
+        "Review: the picture could not be prepared.": "Розбір: не вдалося підготувати картинку.",
+        "Review: the API key was not accepted.": "Розбір: API-ключ не прийнято.",
+        "Review: no credit left on this API key.": "Розбір: на цьому API-ключі скінчилися кошти.",
+        "Review: the service blocked this picture ({}).":
+            "Розбір: сервіс заблокував цю картинку ({}).",
+        "Review: this API key may not use the model.":
+            "Розбір: цьому API-ключу модель недоступна.",
+        "Review: the picture is too large to send.": "Розбір: картинка завелика.",
+        "Review: too many requests or no credit left, try again later.":
+            "Розбір: забагато запитів або скінчилися кошти, спробуй пізніше.",
+        "Review: the service is overloaded, try again in a minute.":
+            "Розбір: сервіс перевантажений, спробуй за хвилину.",
+        "Review: the service failed ({}), try again.": "Розбір: збій сервісу ({}), спробуй ще раз.",
+        "Review: error {}. {}": "Розбір: помилка {}. {}",
+        "Review: no answer ({}).": "Розбір: немає відповіді ({}).",
+        "Review: the picture is not there any more.": "Розбір: картинки вже немає на місці.",
+        "Review: no answer.": "Розбір: немає відповіді.",
+    },
+}
+
+
+def tr(text):
+    """The text in the language of the panel (English when there is none)."""
+    return TR.get(LANG, {}).get(text, text)
+
+
+# ---------------------------------------------------------------------------
+# Grid geometry. Everything is in frame units: (0, 0) is the top left corner
+# of the render frame, (1, 1) the bottom right; aspect = frame width / height.
+# A shape is (points, closed, dim): dim ones are construction lines.
+# ---------------------------------------------------------------------------
+def inscribed(aspect, ratio):
+    """Largest centred rectangle of the width / height `ratio` inside a frame
+    of the given aspect: (x, y, w, h) in frame units."""
+    if aspect <= 0 or ratio <= 0:
+        return (0.0, 0.0, 1.0, 1.0)
+    if aspect > ratio:
+        w, h = ratio / aspect, 1.0
+    else:
+        w, h = 1.0, aspect / ratio
+    return ((1.0 - w) / 2.0, (1.0 - h) / 2.0, w, h)
+
+
+def crop_rect(aspect, ratio, scale=1.0):
+    """The crop: the largest rectangle of that ratio in the frame, made
+    smaller around the middle of the frame by `scale` (1 = as large as it
+    gets): (x, y, w, h) in frame units."""
+    _x, _y, w, h = inscribed(aspect, ratio)
+    scale = min(1.0, max(0.05, float(scale)))
+    w, h = w * scale, h * scale
+    return ((1.0 - w) / 2.0, (1.0 - h) / 2.0, w, h)
+
+
+def _lines(xs, ys):
+    shapes = [([(x, 0.0), (x, 1.0)], False, False) for x in xs]
+    shapes += [([(0.0, y), (1.0, y)], False, False) for y in ys]
+    return shapes
+
+
+def _flip(points, variant):
+    """Variant bit 1 mirrors left-right, bit 2 top-bottom."""
+    return [((1.0 - x) if variant & 1 else x, (1.0 - y) if variant & 2 else y)
+            for x, y in points]
+
+
+def triangle_shapes(aspect, variant):
+    """The diagonal from the bottom left to the top right corner and the
+    perpendiculars dropped on it from the other two corners."""
+    a2 = aspect * aspect
+    t1 = 1.0 / (a2 + 1.0)                   # foot of the one from the top left
+    t2 = a2 / (a2 + 1.0)                    # ... from the bottom right
+    lines = [[(0.0, 1.0), (1.0, 0.0)],
+             [(0.0, 0.0), (t1, 1.0 - t1)],
+             [(1.0, 1.0), (t2, 1.0 - t2)]]
+    return [(_flip(points, variant & 1), False, False) for points in lines]
+
+
+def dynamic_shapes(aspect):
+    """Both diagonals and the four reciprocals: from every corner, the line
+    perpendicular to the diagonal it is not on, up to the edge of the frame."""
+    t = min(aspect, 1.0 / aspect)
+    end = (t / aspect, aspect * t)          # of the one from the top left
+    shapes = [([(0.0, 1.0), (1.0, 0.0)], False, False),
+              ([(0.0, 0.0), (1.0, 1.0)], False, False)]
+    for variant in range(4):
+        shapes.append((_flip([(0.0, 0.0), end], variant), False, True))
+    return shapes
+
+
+def spiral_shapes(aspect, variant, turns=10, steps=12):
+    """Golden spiral with its squares, inside the largest golden rectangle
+    that fits the frame (lying for a landscape frame, standing for a portrait
+    one), so the spiral is never stretched."""
+    landscape = aspect >= 1.0
+    bx, by, bw, bh = inscribed(aspect, PHI if landscape else 1.0 / PHI)
+
+    def place(px, py):
+        u, v = px / PHI, py
+        if variant & 1:
+            u = 1.0 - u
+        if variant & 2:
+            v = 1.0 - v
+        if not landscape:
+            u, v = v, u
+        return (bx + u * bw, by + v * bh)
+
+    # A golden rectangle PHI x 1: cut a square off the left, the top, the
+    # right, the bottom of what is left, and so on; each square holds a
+    # quarter of a circle.
+    x, y, w, h = 0.0, 0.0, PHI, 1.0
+    curve, squares = [], []
+    for i in range(turns):
+        side = i % 4
+        if side == 0:
+            s = h
+            corner, centre = (x, y), (x + s, y + s)
+            x += s
+            w -= s
+        elif side == 1:
+            s = w
+            corner, centre = (x, y), (x, y + s)
+            y += s
+            h -= s
+        elif side == 2:
+            s = h
+            corner, centre = (x + w - s, y), (x + w - s, y)
+            w -= s
+        else:
+            s = w
+            corner, centre = (x, y + h - s), (x + s, y + h - s)
+            h -= s
+        squares.append([place(corner[0], corner[1]), place(corner[0] + s, corner[1]),
+                        place(corner[0] + s, corner[1] + s), place(corner[0], corner[1] + s)])
+        start = 180.0 + 90.0 * side
+        for k in range(steps + 1):
+            if k == 0 and curve:
+                continue                    # the arcs share their end points
+            angle = math.radians(start + 90.0 * k / steps)
+            curve.append(place(centre[0] + s * math.cos(angle),
+                               centre[1] + s * math.sin(angle)))
+    shapes = [(square, True, True) for square in squares]
+    shapes.append((curve, False, False))
+    return shapes
+
+
+def grid_shapes(key, aspect, variant=0, divs=(4, 4), crop=1.0, crop_scale=1.0):
+    """Shapes of one grid for a frame of the given aspect."""
+    if aspect <= 0:
+        return []
+    if key == "thirds":
+        return _lines((1.0 / 3.0, 2.0 / 3.0), (1.0 / 3.0, 2.0 / 3.0))
+    if key == "phi":
+        return _lines((1.0 - 1.0 / PHI, 1.0 / PHI), (1.0 - 1.0 / PHI, 1.0 / PHI))
+    if key == "diagonals":
+        return [([(0.0, 0.0), (1.0, 1.0)], False, False),
+                ([(0.0, 1.0), (1.0, 0.0)], False, False)]
+    if key == "triangle":
+        return triangle_shapes(aspect, variant)
+    if key == "spiral":
+        return spiral_shapes(aspect, variant)
+    if key == "dynamic":
+        return dynamic_shapes(aspect)
+    if key == "cross":
+        return _lines((0.5,), (0.5,))
+    if key == "custom":
+        nx, ny = max(0, int(divs[0])), max(0, int(divs[1]))
+        return _lines([float(i) / (nx + 1) for i in range(1, nx + 1)],
+                      [float(i) / (ny + 1) for i in range(1, ny + 1)])
+    if key == "crop":
+        x, y, w, h = crop_rect(aspect, crop, crop_scale)
+        return [([(x, y), (x + w, y), (x + w, y + h), (x, y + h)], True, False)]
+    return []
+
+
+# ---------------------------------------------------------------------------
+# Camera hints. The maths works on plain tuples, so it is checked without a
+# scene; read_camera() further down fills `info` from a camera node.
+# ---------------------------------------------------------------------------
+def _dot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def _unit(v):
+    length = math.sqrt(_dot(v, v))
+    return None if length < 1e-9 else (v[0] / length, v[1] / length, v[2] / length)
+
+
+def level_axes(direction):
+    """(right, up) of a camera that looks along `direction` with a level
+    horizon, or None when it looks straight up or down."""
+    d = _unit(direction)
+    right = _unit(_cross(d, (0.0, 0.0, 1.0))) if d else None
+    if right is None:
+        return None
+    return right, _cross(right, d)
+
+
+def camera_angles(right, direction):
+    """(pitch, roll) in degrees from the camera's right axis and the way it
+    looks: pitch above (+) or below (-) the horizontal, roll around the view
+    axis (+ when the right side of the camera is the higher one)."""
+    d = _unit(direction)
+    r = _unit(right)
+    if d is None or r is None:
+        return 0.0, 0.0
+    pitch = math.degrees(math.asin(max(-1.0, min(1.0, d[2]))))
+    axes = level_axes(d)
+    if axes is None:
+        return pitch, 0.0
+    return pitch, math.degrees(math.atan2(_dot(r, axes[1]), _dot(r, axes[0])))
+
+
+def focal_length(fov):
+    """Focal length in mm on 36 mm film for a horizontal field of view."""
+    half = math.radians(min(179.0, max(1.0, fov))) / 2.0
+    return 18.0 / math.tan(half)
+
+
+def camera_hints(info):
+    """What to say about a camera: [{key, level, text, fixes}], level is
+    "ok", "warn" or "info", fixes are (button text, action of fix_camera)."""
+    hints = []
+
+    def add(key, level, text, fixes=()):
+        hints.append({"key": key, "level": level, "text": text, "fixes": list(fixes)})
+
+    roll = info["roll"]
+    if abs(roll) < LEVEL_EPS:
+        add("roll", "ok", tr("Horizon is level"))
+    else:
+        add("roll", "warn", tr("Horizon is tilted {:.1f}°: the camera leans to the {}").format(
+            abs(roll), tr("left") if roll > 0 else tr("right")), [("Level", "level_roll")])
+
+    pitch = info["pitch"]
+    way = tr("up") if pitch > 0 else tr("down")
+    if abs(pitch) < LEVEL_EPS:
+        add("verticals", "ok", tr("Verticals are parallel"))
+    elif info["corrected"]:
+        add("verticals", "ok",
+            tr("Verticals are corrected in the camera (it looks {:.1f}° {})")
+            .format(abs(pitch), way))
+    elif abs(pitch) <= DELIBERATE_PITCH:
+        fixes = [("Correct", "auto_tilt")] if info["can_correct"] else []
+        fixes.append(("Level camera", "level_pitch"))
+        add("verticals", "warn", tr("Camera looks {:.1f}° {}: verticals converge").format(
+            abs(pitch), way), fixes)
+    else:
+        add("verticals", "info",
+            tr("Camera looks {:.0f}° {}: a chosen angle, verticals converge")
+            .format(abs(pitch), way))
+
+    focal = focal_length(info["fov"])
+    if focal < 18.0:
+        add("lens", "warn", tr("Very wide lens ({:.0f} mm): things near the edges stretch")
+            .format(focal))
+    elif focal < 24.0:
+        add("lens", "info", tr("Wide lens ({:.0f} mm): keep objects away from the edges")
+            .format(focal))
+    else:
+        add("lens", "ok", tr("Lens {:.0f} mm").format(focal))
+
+    height = info.get("height_m")
+    if height is not None:
+        if height < 0.6:
+            note = tr(", a low point of view")
+        elif height > 1.8:
+            note = tr(", a high point of view")
+        else:
+            note = ""
+        add("height", "info",
+            tr("Camera is {:.2f} m above the scene zero{}").format(height, note))
+    return hints
+
+
+# ---------------------------------------------------------------------------
+# Object hints: where a thing sits in the frame and how to move it along the
+# floor so that it lands on a line or a power point of a grid.
+#
+# A `view` is {"rows": the four rows of the viewport's world-to-view matrix,
+# "tan": tan(horizontal fov / 2), "aspect": frame width / height}. The matrix
+# is the viewport's own (viewport.getTM), not the camera node's: a tilt or
+# shift of the camera lives in it as a shear, and a projection worked out
+# from the node alone is off by tens of pixels then (probed with CoronaCam).
+# ---------------------------------------------------------------------------
+def project(view, p):
+    """World point -> (u, v, depth) in frame units; None behind the camera."""
+    r1, r2, r3, t = view["rows"]
+    x = p[0] * r1[0] + p[1] * r2[0] + p[2] * r3[0] + t[0]
+    y = p[0] * r1[1] + p[1] * r2[1] + p[2] * r3[1] + t[1]
+    depth = -(p[0] * r1[2] + p[1] * r2[2] + p[2] * r3[2] + t[2])
+    if depth <= 1e-9:
+        return None
+    a = view["tan"]
+    b = a / view["aspect"]
+    return (0.5 + x / (depth * a) / 2.0, 0.5 - y / (depth * b) / 2.0, depth)
+
+
+def unproject_to_height(view, u, v, height):
+    """World point of the given height (Z) seen at (u, v) of the frame, or
+    None when the view never meets that height there."""
+    r1, r2, r3, t = view["rows"]
+    cx = view["tan"] * (2.0 * u - 1.0)
+    cy = view["tan"] / view["aspect"] * (1.0 - 2.0 * v)
+    # x + z * cx = 0 and y + z * cy = 0 in view space: two lines in X, Y.
+    a11, a12 = r1[0] + cx * r1[2], r2[0] + cx * r2[2]
+    a21, a22 = r1[1] + cy * r1[2], r2[1] + cy * r2[2]
+    b1 = -(height * (r3[0] + cx * r3[2]) + t[0] + cx * t[2])
+    b2 = -(height * (r3[1] + cy * r3[2]) + t[1] + cy * t[2])
+    det = a11 * a22 - a12 * a21
+    if abs(det) < 1e-12:
+        return None
+    point = ((b1 * a22 - a12 * b2) / det, (a11 * b2 - b1 * a21) / det, height)
+    return point if project(view, point) is not None else None
+
+
+def floor_axes(view):
+    """(right, forward): unit directions along the floor that move a thing
+    to the right of the frame and away from the camera."""
+    r1, r2, r3, _t = view["rows"]
+    right = _unit((r1[0], r2[0], 0.0))
+    forward = _unit((-r1[2], -r2[2], 0.0))
+    return right, forward
+
+
+def frame_box(view, corners):
+    """(u0, v0, u1, v1) of world points in the frame, None when one of them
+    is behind the camera."""
+    us, vs = [], []
+    for corner in corners:
+        point = project(view, corner)
+        if point is None:
+            return None
+        us.append(point[0])
+        vs.append(point[1])
+    return (min(us), min(vs), max(us), max(vs))
+
+
+def box_centre(box):
+    return ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
+
+
+def solve_move(view, corners, anchor, target, sideways=None, steps=12):
+    """How to move a thing along the floor so that the middle of what it
+    covers in the frame comes to `target` (u, v): (dx, dy, 0), or None when
+    it cannot get there. With `sideways` (a unit direction) it only slides
+    along that, and only the u of the target counts."""
+    delta = (0.0, 0.0, 0.0)
+    for _ in range(steps):
+        moved = [(c[0] + delta[0], c[1] + delta[1], c[2]) for c in corners]
+        box = frame_box(view, moved)
+        if box is None:
+            return None
+        centre = box_centre(box)
+        du = target[0] - centre[0]
+        dv = 0.0 if sideways else target[1] - centre[1]
+        if abs(du) < 1e-6 and abs(dv) < 1e-6:
+            break
+        at = (anchor[0] + delta[0], anchor[1] + delta[1], anchor[2])
+        seen = project(view, at)
+        if seen is None:
+            return None
+        there = unproject_to_height(view, seen[0] + du, seen[1] + dv, at[2])
+        if there is None:
+            return None
+        step = (there[0] - at[0], there[1] - at[1], 0.0)
+        if sideways:
+            along = _dot(step, sideways)
+            step = (sideways[0] * along, sideways[1] * along, 0.0)
+        delta = (delta[0] + step[0], delta[1] + step[1], 0.0)
+    return delta
+
+
+def grid_targets(key, aspect, variant=0, divs=(4, 4)):
+    """What a grid offers to put things on: (x of its vertical lines, its
+    power points), in frame units."""
+    def crossings(xs, ys):
+        return list(xs), [(x, y) for x in xs for y in ys]
+
+    if aspect <= 0:
+        return [], []
+    if key == "thirds":
+        return crossings((1.0 / 3.0, 2.0 / 3.0), (1.0 / 3.0, 2.0 / 3.0))
+    if key == "phi":
+        return crossings((1.0 - 1.0 / PHI, 1.0 / PHI), (1.0 - 1.0 / PHI, 1.0 / PHI))
+    if key == "cross":
+        return crossings((0.5,), (0.5,))
+    if key == "custom":
+        nx, ny = max(0, int(divs[0])), max(0, int(divs[1]))
+        return crossings([float(i) / (nx + 1) for i in range(1, nx + 1)],
+                         [float(i) / (ny + 1) for i in range(1, ny + 1)])
+    if key == "diagonals":
+        return [], [(0.5, 0.5)]
+    if key == "triangle":                   # where the perpendiculars meet the diagonal
+        return [], [shape[0][1] for shape in triangle_shapes(aspect, variant)[1:]]
+    if key == "spiral":                     # the eye of the spiral
+        return [], [spiral_shapes(aspect, variant)[-1][0][-1]]
+    if key == "dynamic":                    # the centre and the feet of the reciprocals
+        feet = [shape[0][1] for shape in triangle_shapes(aspect, 0)[1:]]
+        feet += [shape[0][1] for shape in triangle_shapes(aspect, 1)[1:]]
+        return [], [(0.5, 0.5)] + feet
+    return [], []
+
+
+def placement(view, corners, anchor, lines, points):
+    """Where a thing sits and how to bring it to the nearest line and the
+    nearest power point: {"centre", "line": (x, move) or None, "point":
+    ((u, v), move) or None}; a move is (dx, dy, 0), None when unreachable,
+    and (0, 0, 0) when it is there already. None when it is not in view."""
+    box = frame_box(view, corners)
+    if box is None:
+        return None
+    centre = box_centre(box)
+    aspect = view["aspect"]
+    result = {"centre": centre, "line": None, "point": None}
+    if lines:
+        x = min(lines, key=lambda value: abs(value - centre[0]))
+        if abs(x - centre[0]) < ON_LINE:
+            move = (0.0, 0.0, 0.0)
+        else:
+            move = solve_move(view, corners, anchor, (x, centre[1]),
+                              sideways=floor_axes(view)[0])
+        result["line"] = (x, move)
+    if points:
+        def apart(point):                   # as seen: the frame is wider than it is high
+            return math.hypot((point[0] - centre[0]) * aspect, point[1] - centre[1])
+        point = min(points, key=apart)
+        if apart(point) < ON_LINE * 1.5:
+            move = (0.0, 0.0, 0.0)
+        else:
+            move = solve_move(view, corners, anchor, point)
+        result["point"] = (point, move)
+    return result
+
+
+def describe_move(view, move, fmt):
+    """A move along the floor in words: '12cm right, 30cm closer'; fmt turns
+    a length into text."""
+    right, forward = floor_axes(view)
+    parts = []
+    for axis, plus, minus in ((right, tr("right"), tr("left")),
+                              (forward, tr("further"), tr("closer"))):
+        if axis is None:
+            continue
+        amount = _dot(move, axis)
+        if abs(amount) > 1e-4 * max(1.0, math.sqrt(_dot(move, move))):
+            parts.append("{} {}".format(fmt(abs(amount)), plus if amount > 0 else minus))
+    return ", ".join(parts)
+
+
+def is_still(move):
+    return move is not None and abs(move[0]) < 1e-9 and abs(move[1]) < 1e-9
+
+
+def object_hint(index, name, view, place, fmt):
+    """The hint of one selected object from its placement()."""
+    line, point = place["line"], place["point"]
+    on_line = line is not None and is_still(line[1])
+    on_point = point is not None and is_still(point[1])
+    parts, fixes = [], []
+    if on_point:
+        return {"key": "object{}".format(index), "level": "ok", "fixes": [],
+                "text": tr("{} sits on a power point").format(name)}
+    if on_line:
+        parts.append(tr("sits on a line"))
+    elif line is not None:
+        if line[1] is None:
+            parts.append(tr("cannot reach the nearest line along the floor"))
+        else:
+            parts.append(tr("to the nearest line: {}").format(
+                describe_move(view, line[1], fmt)))
+            fixes.append(("To line", ("move", index, "line")))
+    if point is not None:
+        if point[1] is None:
+            parts.append(tr("cannot reach the nearest power point along the floor"))
+        else:
+            parts.append(tr("to the power point: {}").format(
+                describe_move(view, point[1], fmt)))
+            fixes.append(("To point", ("move", index, "point")))
+    return {"key": "object{}".format(index), "fixes": fixes,
+            "level": "ok" if on_line else ("warn" if fixes else "info"),
+            "text": "{}: {}".format(name, "; ".join(parts))}
+
+
+# ---------------------------------------------------------------------------
+# The frame as a whole: what its edges cut or touch, and how the things in
+# it weigh left against right. Works on the boxes the objects cover in the
+# frame, so it is a quick look, not a judgement: boxes overlap and hide
+# each other, and a box is larger than the thing in it.
+# ---------------------------------------------------------------------------
+EDGES = ("the left edge", "the top edge", "the right edge", "the bottom edge")
+BACKDROP_SPAN = 0.6                         # wider or higher than this: walls, floor, ceiling
+TOUCH = 0.008                               # this close to an edge reads as touching it
+LEAN = 0.68                                 # this share of the weight on one side is a lean
+
+
+def frame_check(items, limit=6):
+    """Hints for [(name, (u0, v0, u1, v1))], the boxes of the visible
+    objects in frame units. Returns (hints, index of the object of each
+    hint that has a "Select" button, in the order of the hints)."""
+    found = []                              # (area in view, index, text)
+    left = right = 0.0
+    in_view = 0
+    for index, (name, box) in enumerate(items):
+        u0, v0, u1, v1 = box
+        area = (u1 - u0) * (v1 - v0)
+        cu0, cv0, cu1, cv1 = max(u0, 0.0), max(v0, 0.0), min(u1, 1.0), min(v1, 1.0)
+        if area <= 1e-9 or cu1 <= cu0 or cv1 <= cv0:
+            continue                        # not in the frame
+        if cu1 - cu0 > BACKDROP_SPAN or cv1 - cv0 > BACKDROP_SPAN:
+            continue                        # the room itself is always cut
+        seen = (cu1 - cu0) * (cv1 - cv0)
+        in_view += 1
+        middle = min(max(0.5, cu0), cu1)
+        left += (middle - cu0) * (cv1 - cv0)
+        right += (cu1 - middle) * (cv1 - cv0)
+        share = seen / area
+        if share < 0.02:
+            continue
+        if share < 0.98:
+            over = (-u0, -v0, u1 - 1.0, v1 - 1.0)
+            edge = tr(EDGES[max(range(4), key=lambda i: over[i])])
+            if share < 0.5:
+                text = tr("{} barely shows at {}: take it out or bring it in").format(
+                    name, edge)
+            else:
+                text = tr("{} is cut by {}, {:.0f}% of it is outside").format(
+                    name, edge, (1.0 - share) * 100.0)
+        else:
+            gaps = (u0, v0, 1.0 - u1, 1.0 - v1)
+            nearest = min(range(4), key=lambda i: gaps[i])
+            if gaps[nearest] >= TOUCH:
+                continue
+            text = tr("{} touches {}: give it some air").format(name, tr(EDGES[nearest]))
+        found.append((seen, index, text))
+    if not in_view:
+        return [], []                       # nothing but the room: nothing to say
+    found.sort(key=lambda item: -item[0])
+    hints, picks = [], []
+    for _seen, index, text in found[:limit]:
+        hints.append({"key": "edge{}".format(len(picks)), "level": "warn", "text": text,
+                      "fixes": [("Select", ("select", len(picks)))]})
+        picks.append(index)
+    if len(found) > limit:
+        hints.append({"key": "more", "level": "info", "fixes": [],
+                      "text": tr("and {} more at the edges").format(len(found) - limit)})
+    if not found:
+        hints.append({"key": "edges", "level": "ok", "fixes": [],
+                      "text": tr("Nothing is cut by the edges of the frame or touches them")})
+    total = left + right
+    if total > 0.01:
+        share = left / total
+        if share >= LEAN or share <= 1.0 - LEAN:
+            hints.append({"key": "balance", "level": "warn", "fixes": [],
+                          "text": tr("The frame leans to the {}: {:.0f}% of what is in view sits "
+                                     "there (by the boxes of the objects)").format(
+                                         tr("left") if share >= LEAN else tr("right"),
+                                         max(share, 1.0 - share) * 100.0)})
+        else:
+            hints.append({"key": "balance", "level": "ok", "fixes": [],
+                          "text": tr("Left and right are in balance: {:.0f} / {:.0f}").format(
+                              share * 100.0, (1.0 - share) * 100.0)})
+    return hints, picks
+
+
+# ---------------------------------------------------------------------------
+# Render review: what is asked of the model and how its answer is read.
+# ---------------------------------------------------------------------------
+class ReviewError(RuntimeError):
+    """Anything that kept a review from arriving; the text goes to the status line."""
+
+
+REVIEW_SYSTEM = """You are an art director reviewing the composition of a finished 3D render \
+(interior, architectural or product visualisation) for the 3D artist who made it. The artist \
+still has the scene open and can move the camera, change the lens, and move or swap decor, so \
+your advice is acted on directly in 3D.
+
+Judge the composition, not the rendering: framing and crop, where the main subject and the \
+decor sit against the compositional lines (thirds, golden ratio, diagonals), balance of \
+visual weight, leading lines, horizon and verticals, layers of depth, empty space, what the \
+edges of the frame cut or touch, and how light and contrast pull the eye. Leave noise, \
+materials and render settings alone unless they change where the eye goes.
+
+Be specific enough to act on: name the object, say which way to move it or the camera and \
+roughly how far (as a share of the frame, or in plain words such as "half its own width"). \
+Give each issue the point of the frame it is about, x and y from 0 to 1 with the origin at \
+the top left corner. List at most {max_issues} issues, the one that would improve the picture \
+most first. Name real strengths too, so that the artist knows what to keep. If the framing \
+is already good, say so and keep the list short rather than inventing problems.
+
+The score is from 1 to 10 for composition alone: 5 is a competent but unremarkable frame, 8 \
+and above is portfolio quality.
+
+Write every text in {language}."""
+
+_TEXT = {"type": "string"}
+REVIEW_SCHEMA = {
+    "type": "object", "additionalProperties": False,
+    "required": ["summary", "score", "strengths", "issues", "crop"],
+    "properties": {
+        "summary": dict(_TEXT, description="Two or three sentences: the overall verdict."),
+        "score": {"type": "integer", "description": "1 to 10, composition only."},
+        "strengths": {"type": "array", "items": _TEXT,
+                      "description": "What works and should be kept, one short sentence each."},
+        "issues": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False,
+            "required": ["title", "severity", "x", "y", "advice"],
+            "properties": {
+                "title": dict(_TEXT, description="The problem in a few words."),
+                "severity": {"type": "string", "enum": ["high", "medium", "low"]},
+                "x": {"type": "number", "description": "0 (left edge) to 1 (right edge)."},
+                "y": {"type": "number", "description": "0 (top edge) to 1 (bottom edge)."},
+                "advice": dict(_TEXT, description="What to do about it in the 3D scene."),
+            }}},
+        "crop": dict(_TEXT, description="A better crop or format if there is one, else an "
+                                        "empty string."),
+    },
+}
+
+
+def review_context(width, height, camera_lines=(), grids=()):
+    """The text sent next to the picture: what the panel already knows."""
+    lines = ["Review the composition of this render ({} x {} pixels).".format(width, height)]
+    if camera_lines:
+        lines.append("What the scene says about the camera this was rendered from:")
+        lines += ["- " + line for line in camera_lines]
+    if grids:
+        lines.append("The artist composes with these guides, refer to them where it helps: "
+                     + ", ".join(grids) + ".")
+    return "\n".join(lines)
+
+
+def provider_info(provider):
+    """(id, name, default model, endpoint, key prefixes) of a service; the
+    first one for an id that is not known."""
+    for info in PROVIDERS:
+        if info[0] == provider:
+            return info
+    return PROVIDERS[0]
+
+
+def guess_provider(key):
+    """The service an API key looks like it belongs to, or None. The longer
+    beginnings are tried first: 'sk-ant-' and 'sk-or-' also begin with 'sk-'."""
+    key = (key or "").strip()
+    pairs = [(prefix, info[0]) for info in PROVIDERS for prefix in info[4]]
+    for prefix, provider in sorted(pairs, key=lambda pair: -len(pair[0])):
+        if key.startswith(prefix):
+            return provider
+    return None
+
+
+def review_request(key, image_b64, media_type, context, language,
+                   provider="anthropic", model=""):
+    """(url, headers, body) of the review call to a service."""
+    _id, _name, default_model, url, _prefixes = provider_info(provider)
+    provider = _id
+    model = (model or "").strip() or default_model
+    key = key.strip()
+    system = REVIEW_SYSTEM.replace("{language}", language).replace(
+        "{max_issues}", str(MAX_ISSUES))
+    if provider == "anthropic":
+        body = {
+            "model": model,
+            "max_tokens": 16000,
+            "output_config": {"effort": "high",
+                              "format": {"type": "json_schema", "schema": REVIEW_SCHEMA}},
+            "fallbacks": "default",
+            "system": system,
+            "messages": [{"role": "user", "content": [
+                {"type": "image",
+                 "source": {"type": "base64", "media_type": media_type, "data": image_b64}},
+                {"type": "text", "text": context},
+            ]}],
+        }
+        headers = {"x-api-key": key, "anthropic-version": API_VERSION,
+                   "anthropic-beta": FALLBACK_BETA, "content-type": "application/json"}
+    elif provider == "gemini":
+        # Only what the generateContent reference shows word for word is used:
+        # one user turn of parts, JSON asked for by responseMimeType. The
+        # schema travels in the text, and the answer is checked on arrival.
+        prompt = "{}\n\nAnswer with one JSON object that follows this JSON schema:\n{}\n\n{}".format(
+            system, json.dumps(REVIEW_SCHEMA), context)
+        body = {
+            "contents": [{"parts": [
+                {"text": prompt},
+                {"inline_data": {"mime_type": media_type, "data": image_b64}},
+            ]}],
+            "generationConfig": {"responseMimeType": "application/json",
+                                 "maxOutputTokens": 16000},
+        }
+        url = url.replace("{model}", model) + "?key=" + key
+        headers = {"Content-Type": "application/json"}
+    else:                                   # openai, xai, openrouter: the Responses API
+        body = {
+            "model": model,
+            "input": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": [
+                    {"type": "input_text", "text": context},
+                    {"type": "input_image",
+                     "image_url": "data:{};base64,{}".format(media_type, image_b64)},
+                ]},
+            ],
+            "text": {"format": {"type": "json_schema", "name": "composition_review",
+                                "schema": REVIEW_SCHEMA, "strict": True}},
+            "max_output_tokens": 16000,
+        }
+        headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
+    return url, headers, json.dumps(body).encode("utf-8")
+
+
+def _clamp01(value):
+    return min(1.0, max(0.0, float(value)))
+
+
+def review_text(data, provider="anthropic"):
+    """The text of the model's answer out of a service's response; raises
+    ReviewError when the service declined, cut the answer short or sent none."""
+    unreadable = ReviewError(tr("Review: the answer could not be read."))
+    declined = ReviewError(tr("Review: the model declined to review this picture."))
+    cut_off = ReviewError(tr("Review: the answer was cut off, try again."))
+    if not isinstance(data, dict):
+        raise unreadable
+    try:
+        if provider == "anthropic":
+            if data.get("stop_reason") == "refusal":
+                raise declined
+            if data.get("stop_reason") == "max_tokens":
+                raise cut_off
+            for block in data.get("content") or []:
+                if block.get("type") == "text":
+                    return block.get("text") or ""
+        elif provider == "gemini":
+            blocked = (data.get("promptFeedback") or {}).get("blockReason")
+            if blocked:
+                raise ReviewError(tr("Review: the service blocked this picture ({}).")
+                                  .format(blocked))
+            candidate = (data.get("candidates") or [{}])[0]
+            reason = candidate.get("finishReason")
+            if reason == "MAX_TOKENS":
+                raise cut_off
+            parts = (candidate.get("content") or {}).get("parts") or []
+            text = "".join(part.get("text") or "" for part in parts
+                           if not part.get("thought"))
+            if text:
+                return text
+            if reason and reason != "STOP":
+                raise ReviewError(tr("Review: the service blocked this picture ({}).")
+                                  .format(reason))
+        else:                               # the Responses API
+            if data.get("status") == "incomplete":
+                reason = (data.get("incomplete_details") or {}).get("reason")
+                raise declined if reason == "content_filter" else cut_off
+            for item in data.get("output") or []:
+                if item.get("type") != "message":
+                    continue
+                for part in item.get("content") or []:
+                    if part.get("type") == "refusal":
+                        raise declined
+                    if part.get("type") == "output_text":
+                        return part.get("text") or ""
+    except AttributeError:                  # not the shape that was promised
+        pass
+    raise unreadable
+
+
+def parse_review(data, provider="anthropic"):
+    """The review out of a service's answer, tidied: {"summary", "score",
+    "strengths", "issues": [{"title", "severity", "x", "y", "advice"}],
+    "crop"}. Raises ReviewError when there is none."""
+    text = review_text(data, provider).strip()
+    if text.startswith("```"):              # a model that fences its JSON anyway
+        text = text.strip("`").strip()
+        if text.lower().startswith("json"):
+            text = text[4:]
+    try:
+        raw = json.loads(text)
+        review = {
+            "summary": str(raw["summary"]).strip(),
+            "score": min(10, max(1, int(raw["score"]))),
+            "strengths": [str(item).strip() for item in raw.get("strengths") or []
+                          if str(item).strip()],
+            "issues": [],
+            "crop": str(raw.get("crop") or "").strip(),
+        }
+        for item in (raw.get("issues") or [])[:MAX_ISSUES]:
+            severity = item.get("severity")
+            review["issues"].append({
+                "title": str(item["title"]).strip(),
+                "severity": severity if severity in ("high", "medium", "low") else "medium",
+                "x": _clamp01(item["x"]), "y": _clamp01(item["y"]),
+                "advice": str(item["advice"]).strip(),
+            })
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise ReviewError(tr("Review: the answer could not be read."))
+    return review
+
+
+def review_rows(review):
+    """A review as hint rows of the panel."""
+    rows = [{"key": "summary", "level": "info", "fixes": [],
+             "text": "{}/10. {}".format(review["score"], review["summary"])}]
+    for index, issue in enumerate(review["issues"]):
+        rows.append({"key": "issue{}".format(index), "fixes": [],
+                     "level": {"high": "bad", "medium": "warn"}.get(issue["severity"], "info"),
+                     "text": "{}. {}: {}".format(index + 1, issue["title"], issue["advice"])})
+    for index, text in enumerate(review["strengths"]):
+        rows.append({"key": "strength{}".format(index), "level": "ok", "fixes": [], "text": text})
+    if review["crop"]:
+        rows.append({"key": "crop", "level": "info", "fixes": [],
+                     "text": tr("Crop: ") + review["crop"]})
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# Themes (shared look of the AD Tools panels, see Layer Manager and Backdrop)
+# ---------------------------------------------------------------------------
+DARK = {
+    "window": "#1f2125", "titlebar": "#17181b", "surface": "#262930",
+    "hover": "#2f333b", "border": "#363a42", "text": "#e7e9ec",
+    "text_dim": "#a3a9b3", "text_faint": "#6c727d", "icon_off": "#4d535d",
+    "accent": "#2cc6ea", "accent_hover": "#55d4f2", "accent_pressed": "#1fa7c8",
+    "accent_text": "#04222b", "select": "#1d4250", "pill": "#343841",
+    "button": "#2d3138", "button_hover": "#383d46", "frozen": "#6cb6ff",
+    "warn": "#f5a524", "danger": "#e5484d", "scroll": "#444a54", "ok": "#3ecf8e",
+}
+LIGHT = {
+    "window": "#f3f4f6", "titlebar": "#e6e8eb", "surface": "#ffffff",
+    "hover": "#eef1f4", "border": "#d8dbe0", "text": "#1d2126",
+    "text_dim": "#555c68", "text_faint": "#959ca7", "icon_off": "#c2c7ce",
+    "accent": "#0aa3c6", "accent_hover": "#0cb3d9", "accent_pressed": "#0889a6",
+    "accent_text": "#ffffff", "select": "#d3f1f8", "pill": "#eaecef",
+    "button": "#ffffff", "button_hover": "#eef1f4", "frozen": "#2f7fe0",
+    "warn": "#b86e00", "danger": "#d13438", "scroll": "#c5cad1", "ok": "#1f9d63",
+}
+T = dict(DARK)                              # active theme, see apply_theme()
+
+
+def max_is_dark():
+    """True when the 3ds Max UI uses a dark colour scheme."""
+    try:
+        c = rt.colorMan.getColor(rt.name("background"))
+        return (c.x + c.y + c.z) / 3.0 < 0.5
+    except Exception:
+        return True
+
+
+def themed(css):
+    """Replace @token@ placeholders with colours of the active theme."""
+    for key, value in T.items():
+        css = css.replace("@" + key + "@", value)
+    return css
+
+
+STYLESHEET = """
+QWidget#root { background-color: @window@; }
+QScrollArea#scroll { background-color: @window@; border: none; }
+QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
+QScrollBar::handle:vertical { background: @scroll@; border-radius: 3px; min-height: 24px; }
+QScrollBar::handle:vertical:hover { background: @text_faint@; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+QPushButton#mini:checked { border: 1px solid @accent@; color: @accent@; }
+QPushButton#mini:disabled { color: @text_faint@; }
+QLabel { color: @text@; font: 12px "Segoe UI"; background: transparent; }
+QLabel#status { color: @text_faint@; font: 11px "Segoe UI"; }
+QLabel#caption { color: @text_faint@; font: 11px "Segoe UI"; }
+QLabel#heading { color: @text@; font: 600 12px "Segoe UI"; }
+QPushButton#mini { padding: 3px 8px; border-radius: 6px; font: 11px "Segoe UI"; }
+QFrame#card {
+    background-color: @surface@; border: 1px solid @border@; border-radius: 8px;
+}
+QPushButton {
+    background-color: @button@; color: @text@;
+    border: 1px solid @border@; border-radius: 7px;
+    padding: 6px 12px; font: 12px "Segoe UI";
+}
+QPushButton:hover { background-color: @button_hover@; border: 1px solid @text_faint@; }
+QPushButton:pressed { background-color: @hover@; }
+QPushButton#row {
+    text-align: left; background: transparent; color: @text_dim@;
+    border: 1px solid transparent; border-radius: 6px; padding: 5px 8px;
+}
+QPushButton#row:hover { background-color: @hover@; border: 1px solid transparent; color: @text@; }
+QPushButton#row:checked {
+    background-color: @select@; color: @text@; border: 1px solid @accent@;
+    font: 600 12px "Segoe UI";
+}
+QPushButton#flat {
+    border: none; background: transparent; border-radius: 6px; padding: 0;
+    min-width: 26px; max-width: 26px; min-height: 26px; max-height: 26px;
+}
+QPushButton#flat:hover { background-color: @hover@; border: none; }
+QSpinBox, QComboBox {
+    background-color: @window@; color: @text@;
+    border: 1px solid @border@; border-radius: 6px;
+    padding: 3px 6px; min-height: 18px; font: 12px "Segoe UI";
+    selection-background-color: @accent@; selection-color: @accent_text@;
+}
+QSpinBox:hover, QComboBox:hover { border: 1px solid @text_faint@; }
+QSpinBox:focus, QComboBox:focus { border: 1px solid @accent@; }
+QComboBox QAbstractItemView {
+    background-color: @surface@; color: @text@; border: 1px solid @border@;
+    selection-background-color: @select@; selection-color: @text@; outline: none;
+}
+QSlider::groove:horizontal { height: 4px; border-radius: 2px; background: @pill@; }
+QSlider::sub-page:horizontal { height: 4px; border-radius: 2px; background: @accent@; }
+QSlider::handle:horizontal {
+    width: 12px; height: 12px; margin: -4px 0; border-radius: 6px; background: @text@;
+}
+"""
+
+TITLEBAR_STYLE = """
+QWidget#titlebar { background-color: @titlebar@; }
+QLabel#title { color: @text@; font: 600 12px "Segoe UI"; background: transparent; }
+QLabel#version { color: @text_faint@; font: 11px "Segoe UI"; background: transparent; }
+QPushButton { border: none; background: transparent; border-radius: 5px; }
+QPushButton:hover { background-color: @hover@; }
+QPushButton#close:hover { background-color: @danger@; }
+QPushButton#language { color: @text_dim@; font: 600 10px "Segoe UI"; }
+"""
+
+MENU_STYLE = """
+QMenu {
+    background-color: @surface@; color: @text@;
+    border: 1px solid @border@; border-radius: 8px;
+    padding: 5px; font: 12px "Segoe UI";
+}
+QMenu::item { padding: 6px 24px 6px 12px; border-radius: 5px; }
+QMenu::item:selected { background-color: @select@; color: @text@; }
+QMenu::item:checked { color: @accent@; }
+QMenu::indicator { width: 0; }
+"""
+
+
+# ---------------------------------------------------------------------------
+# Vector icons (24x24 stroke icons, drawn with QtSvg so they stay sharp)
+# ---------------------------------------------------------------------------
+ICONS = {
+    "grid": '<rect x="3" y="3" width="18" height="18" rx="2"/>'
+            '<path d="M9 3v18M15 3v18M3 9h18M3 15h18"/>',
+    "flip": '<path d="M12 3v18"/><path d="M8 8l-4 4 4 4"/><path d="M16 8l4 4-4 4"/>',
+    "plus": '<path d="M12 5v14M5 12h14"/>',
+    "minus": '<path d="M5 12h14"/>',
+    "close": '<path d="M6 6l12 12M18 6L6 18"/>',
+    "sun": '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2'
+           'M4.900 4.900l1.400 1.400M17.700 17.700l1.400 1.400M19.100 4.900l-1.400 1.400'
+           'M6.300 17.700l-1.400 1.400"/>',
+    "moon": '<path d="M21 12.800A9 9 0 1 1 11.200 3a7 7 0 0 0 9.800 9.800z"/>',
+}
+SVG_TEMPLATE = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
+    'stroke="{color}" stroke-width="{width}" stroke-linecap="round" '
+    'stroke-linejoin="round">{body}</svg>'
+)
+_renderers = {}
+
+
+def svg_renderer(name, color, width=2.0):
+    key = (name, color, width)
+    renderer = _renderers.get(key)
+    if renderer is None:
+        data = SVG_TEMPLATE.format(color=color, width=width, body=ICONS[name])
+        renderer = QtSvg.QSvgRenderer(QtCore.QByteArray(data.encode("utf-8")))
+        _renderers[key] = renderer
+    return renderer
+
+
+def make_icon(name, color, size=16):
+    """QIcon for buttons; rendered oversized so it stays crisp on HiDPI."""
+    scale = 4
+    pixmap = QtGui.QPixmap(size * scale, size * scale)
+    pixmap.fill(Qt.transparent)
+    painter = QtGui.QPainter(pixmap)
+    try:
+        svg_renderer(name, color).render(
+            painter, QtCore.QRectF(0, 0, size * scale, size * scale))
+    finally:
+        painter.end()
+    return QtGui.QIcon(pixmap)
+
+
+# ---------------------------------------------------------------------------
+# The viewport the grids are drawn over
+# ---------------------------------------------------------------------------
+def fit_frame(width, height):
+    """Render frame inside a viewport of the given size: (left, top, w, h)."""
+    try:
+        aspect = float(rt.renderWidth) * float(rt.renderPixelAspect) / float(rt.renderHeight)
+    except Exception:
+        aspect = 4.0 / 3.0
+    w, h = float(width), float(height)
+    if h <= 0 or aspect <= 0:
+        return (0.0, 0.0, w, h)
+    if w / h > aspect:
+        w = h * aspect
+    else:
+        h = w / aspect
+    return ((width - w) / 2.0, (height - h) / 2.0, w, h)
+
+
+def target_viewport():
+    """Index of the viewport the grids go on, or None: the active one when it
+    looks through a camera, else the first camera view of the layout (the
+    grids stay on the shot while the user works in a top or side view), else
+    the active one (a perspective view can be composed too)."""
+    try:
+        camera = rt.name("view_camera")
+        active = int(rt.viewport.activeViewport)
+        if rt.viewport.getType(index=active) == camera:
+            return active
+        for index in range(1, int(rt.viewport.numViews) + 1):
+            if rt.viewport.getType(index=index) == camera:
+                return index
+        return active
+    except Exception:
+        return None
+
+
+def viewport_rect(main_window, index=None):
+    """Screen rectangle of a viewport (the active one without an index) as a
+    QRect, or None."""
+    try:
+        hwnd = int(rt.viewport.getHWnd() if index is None
+                   else rt.viewport.getHWnd(index=index))
+    except Exception:
+        return None
+    if not hwnd:
+        return None
+    try:
+        widget = QtWidgets.QWidget.find(hwnd)
+    except Exception:
+        widget = None
+    if widget is not None:
+        return QtCore.QRect(widget.mapToGlobal(QtCore.QPoint(0, 0)), widget.size())
+    import ctypes
+    from ctypes import wintypes
+    r = wintypes.RECT()
+    if not ctypes.windll.user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(r)):
+        return None
+    ratio = main_window.devicePixelRatioF() or 1.0     # native pixels -> Qt units
+    return QtCore.QRect(int(r.left / ratio), int(r.top / ratio),
+                        int((r.right - r.left) / ratio), int((r.bottom - r.top) / ratio))
+
+
+def show_safe_frame():
+    """The grids are fitted to the render frame, which the viewport only
+    shows exactly with Safe Frames on. displaySafeFrames is the switch of the
+    active viewport, so it is only touched when the grids are on that one."""
+    try:
+        if target_viewport() == int(rt.viewport.activeViewport) \
+                and not rt.displaySafeFrames:
+            rt.displaySafeFrames = True
+            rt.redrawViews()
+    except Exception:
+        pass
+
+
+def view_camera():
+    """Camera the viewport with the grids looks through, or None."""
+    index = target_viewport()
+    if index is None:
+        return None
+    try:
+        return rt.viewport.getCamera(index=index)
+    except Exception:
+        return None
+
+
+def _vec(point):
+    return (float(point.x), float(point.y), float(point.z))
+
+
+def units_per_metre():
+    """System units in a metre, None when 3ds Max will not say."""
+    try:
+        return float(rt.units.decodeValue("1m"))
+    except Exception:
+        return None
+
+
+def camera_axes(cam):
+    """(right, view direction, position) of a camera node as tuples: a camera
+    looks down its local -Z with +X to the right."""
+    tm = cam.transform
+    back = _vec(tm.row3)
+    return _vec(tm.row1), (-back[0], -back[1], -back[2]), _vec(tm.row4)
+
+
+def auto_tilt_prop(cam):
+    for name in AUTO_TILT_PROPS:
+        if rt.isProperty(cam, name):
+            return name
+    return None
+
+
+def read_camera(cam):
+    """The `info` camera_hints() works on."""
+    right, direction, pos = camera_axes(cam)
+    pitch, roll = camera_angles(right, direction)
+    try:
+        fov = float(cam.fov)
+    except Exception:
+        fov = float(rt.viewport.getFOV())
+    prop = auto_tilt_prop(cam)
+    scale = units_per_metre()
+    return {
+        "name": str(cam.name), "pitch": pitch, "roll": roll, "fov": fov,
+        "can_correct": prop is not None,
+        "corrected": bool(rt.getProperty(cam, prop)) if prop else False,
+        "height_m": pos[2] / scale if scale else None,
+    }
+
+
+def _aim(cam, direction):
+    """Turn a camera to look along `direction` with a level horizon, where it
+    stands. False when the direction is straight up or down."""
+    axes = level_axes(direction)
+    if axes is None:
+        return False
+    d = _unit(direction)
+    right, up = axes
+    cam.transform = rt.Matrix3(rt.Point3(*right), rt.Point3(*up),
+                               rt.Point3(-d[0], -d[1], -d[2]), cam.transform.row4)
+    return True
+
+
+FIX_LABELS = {"level_roll": "level the horizon", "level_pitch": "level the camera",
+              "auto_tilt": "correct the verticals"}
+
+
+def fix_camera(cam, action):
+    """Apply a fix of camera_hints() as one undo step. True when done."""
+    done = False
+    with pymxs.undo(True, "Composer: " + FIX_LABELS[action]):
+        _right, direction, pos = camera_axes(cam)
+        target = getattr(cam, "target", None)
+        if action == "auto_tilt":
+            prop = auto_tilt_prop(cam)
+            if prop:
+                rt.setProperty(cam, prop, True)
+                done = True
+        elif action == "level_roll":
+            controller = cam.controller
+            if target is not None and rt.isProperty(controller, "Roll_Angle"):
+                controller.Roll_Angle = 0.0     # a camera with a target: the look-at roll
+                done = True
+            else:
+                done = _aim(cam, direction)
+        elif action == "level_pitch":
+            if target is not None:              # bring the target to the camera's height
+                point = target.pos
+                target.pos = rt.Point3(point.x, point.y, pos[2])
+                done = True
+            else:
+                done = _aim(cam, (direction[0], direction[1], 0.0))
+    rt.redrawViews()
+    return done
+
+
+def render_aspect():
+    try:
+        return float(rt.renderWidth) * float(rt.renderPixelAspect) / float(rt.renderHeight)
+    except Exception:
+        return 4.0 / 3.0
+
+
+def read_view():
+    """The `view` of the viewport with the grids, None when it cannot be
+    read: viewport.getTM / getFOV answer for the active viewport, so that has
+    to be the one, and it has to look through a camera (its field of view is
+    then the width of the render frame; checked against gw.wTransPoint)."""
+    try:
+        index = target_viewport()
+        if index is None or index != int(rt.viewport.activeViewport) \
+                or rt.viewport.getType() != rt.name("view_camera"):
+            return None
+        tm = rt.viewport.getTM()
+        fov = float(rt.viewport.getFOV())
+        return {"rows": (_vec(tm.row1), _vec(tm.row2), _vec(tm.row3), _vec(tm.row4)),
+                "tan": math.tan(math.radians(fov) / 2.0), "aspect": render_aspect()}
+    except Exception:
+        return None
+
+
+def subjects():
+    """Selected things to place: the top nodes of the selection (a group or
+    a parent stands for what hangs on it), without cameras, lights and
+    their targets."""
+    nodes = list(rt.selection)
+    handles = set(int(rt.getHandleByAnim(node)) for node in nodes)
+    result = []
+    for node in nodes:
+        parent = node.parent
+        if parent is not None and int(rt.getHandleByAnim(parent)) in handles:
+            continue
+        if rt.superClassOf(node) in (rt.camera, rt.light) \
+                or rt.classOf(node) == rt.Targetobject:
+            continue
+        result.append(node)
+    return result
+
+
+def world_corners(node):
+    """The eight corners of the world box of a node with all that hangs on it."""
+    low, high = None, None
+    stack = [node]
+    while stack:
+        item = stack.pop()
+        stack.extend(list(item.children))
+        a, b = _vec(item.min), _vec(item.max)
+        low = a if low is None else tuple(min(low[i], a[i]) for i in range(3))
+        high = b if high is None else tuple(max(high[i], b[i]) for i in range(3))
+    return [(x, y, z) for x in (low[0], high[0]) for y in (low[1], high[1])
+            for z in (low[2], high[2])]
+
+
+def frame_items(view, limit=5000):
+    """([(name, box in the frame)], [node]) of the visible geometry in front
+    of the camera; at most `limit` objects are looked at."""
+    items, nodes = [], []
+    looked = 0
+    for node in rt.objects:
+        if rt.superClassOf(node) != rt.GeometryClass or node.isHidden:
+            continue
+        looked += 1
+        if looked > limit:
+            break
+        low, high = _vec(node.min), _vec(node.max)
+        box = frame_box(view, [(x, y, z) for x in (low[0], high[0]) for y in (low[1], high[1])
+                               for z in (low[2], high[2])])
+        if box is None:                     # reaches behind the camera: the room, not a thing
+            continue
+        items.append((str(node.name), box))
+        nodes.append(node)
+    return items, nodes
+
+
+def format_length(value):
+    """A length of the scene in the display units of 3ds Max."""
+    try:
+        return str(rt.units.formatValue(float(value)))
+    except Exception:
+        return "{:.1f}".format(value)
+
+
+def move_node(node, move):
+    """Move a node along the floor as one undo step."""
+    with pymxs.undo(True, "Composer: move to the grid"):
+        rt.move(node, rt.Point3(move[0], move[1], 0.0))
+    rt.redrawViews()
+
+
+# ---------------------------------------------------------------------------
+# Render review: the picture, the call, the answers kept on this computer
+# ---------------------------------------------------------------------------
+def encode_image(path, max_edge=REVIEW_MAX_EDGE):
+    """A render ready to send: (base64 text, media type, (width, height) of
+    the original). Scaled down to max_edge on the long side and saved as
+    JPEG; the picture on disk is not touched."""
+    image = QtGui.QImage(path)
+    if image.isNull():
+        raise ReviewError(tr("Review: this file cannot be read as a picture "
+                             "(save the render as JPG or PNG)."))
+    size = (image.width(), image.height())
+    if max(size) > max_edge:
+        image = image.scaled(max_edge, max_edge, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    data = QtCore.QByteArray()
+    buffer = QtCore.QBuffer(data)
+    buffer.open(QtCore.QIODevice.WriteOnly)
+    try:
+        if not image.save(buffer, "JPG", 90):
+            raise ReviewError(tr("Review: the picture could not be prepared."))
+    finally:
+        buffer.close()
+    return bytes(data.toBase64().data()).decode("ascii"), "image/jpeg", size
+
+
+def cert_not_after(der):
+    """Expiry of a DER-encoded X.509 certificate as a naive UTC datetime, or
+    None when it cannot be read. Walks the ASN.1 by hand down to
+    tbsCertificate.validity.notAfter (RFC 5280, 4.1): the ssl module has no
+    public call that decodes a certificate it did not receive from a peer."""
+    def item(pos):
+        tag = der[pos]
+        length = der[pos + 1]
+        pos += 2
+        if length & 0x80:
+            count = length & 0x7F
+            length = int.from_bytes(der[pos:pos + count], "big")
+            pos += count
+        return tag, pos, pos + length
+
+    try:
+        _tag, start, _end = item(0)                 # Certificate
+        _tag, start, _end = item(start)             # tbsCertificate
+        tag, _body, end = item(start)
+        if tag == 0xA0:                             # [0] version, optional
+            tag, _body, end = item(end)
+        pos = end                                   # after serialNumber
+        for _ in range(2):                          # signature, issuer
+            _tag, _body, pos = item(pos)
+        _tag, start, _end = item(pos)               # validity
+        _tag, _body, end = item(start)              # notBefore
+        tag, body, end = item(end)                  # notAfter
+        text = bytes(der[body:end]).decode("ascii")
+        if tag == 0x17:                             # UTCTime YYMMDDHHMMSSZ
+            year = int(text[:2])
+            text = str(2000 + year if year < 50 else 1900 + year) + text[2:]
+        return datetime.datetime(int(text[0:4]), int(text[4:6]), int(text[6:8]),
+                                 int(text[8:10]), int(text[10:12]), int(text[12:14]))
+    except Exception:
+        return None
+
+
+_tls_context = None
+
+
+def tls_context():
+    """SSL context with the Windows certificate stores minus the expired
+    certificates, or None (the Python default) where that is not possible.
+
+    The default context loads every certificate of the stores; an expired
+    one on the way to the root makes OpenSSL give up with 'certificate has
+    expired' although a valid chain exists (seen in 3ds Max 2024 and 2026,
+    see Backdrop)."""
+    global _tls_context
+    if _tls_context is None:
+        try:
+            import ssl
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)   # verifies host and chain
+            now = datetime.datetime.utcnow()
+            loaded = 0
+            for store in ("ROOT", "CA"):
+                for der, encoding, trust in ssl.enum_certificates(store):
+                    if encoding != "x509_asn":
+                        continue
+                    if trust is not True and "1.3.6.1.5.5.7.3.1" not in trust:
+                        continue                    # not trusted for server authentication
+                    expires = cert_not_after(der)
+                    if expires is not None and expires < now:
+                        continue
+                    try:
+                        context.load_verify_locations(cadata=der)
+                        loaded += 1
+                    except Exception:
+                        pass
+            _tls_context = context if loaded else False
+        except Exception:
+            _tls_context = False
+    return _tls_context or None
+
+
+API_ERRORS = {401: "Review: the API key was not accepted.",
+              402: "Review: no credit left on this API key.",
+              403: "Review: this API key may not use the model.",
+              413: "Review: the picture is too large to send.",
+              429: "Review: too many requests or no credit left, try again later.",
+              529: "Review: the service is overloaded, try again in a minute."}
+
+
+def api_call(url, headers, body):
+    """JSON answer of the review call; raises ReviewError with a message for
+    the status line."""
+    import urllib.error
+    import urllib.request
+    try:
+        request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        with urllib.request.urlopen(request, timeout=REVIEW_TIMEOUT,
+                                    context=tls_context()) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        message = tr(API_ERRORS[e.code]) if e.code in API_ERRORS else None
+        if message is None:
+            try:                            # {"type": "error", "error": {"message": ...}}
+                detail = json.loads(e.read().decode("utf-8"))["error"]["message"]
+            except Exception:
+                detail = ""
+            if e.code >= 500:
+                message = tr("Review: the service failed ({}), try again.").format(e.code)
+            else:
+                message = tr("Review: error {}. {}").format(e.code, detail).strip()
+        raise ReviewError(message)
+    except Exception as e:
+        raise ReviewError(tr("Review: no answer ({}).").format(e))
+
+
+def request_review(key, image_b64, media_type, context, language,
+                   provider="anthropic", model=""):
+    answer = api_call(*review_request(key, image_b64, media_type, context, language,
+                                      provider, model))
+    return parse_review(answer, provider)
+
+
+def cache_path():
+    """Reviews are kept on this computer: asking again costs money."""
+    custom = os.environ.get("COMPOSER_CACHE")       # the tests use their own
+    if custom:
+        return custom
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "AD Tools", "Composer", "reviews.json")
+
+
+def review_id(path, language, provider="anthropic", model=""):
+    """Names a review of this very file (as it is on disk now) in a language
+    by a model of a service."""
+    try:
+        stamp = "{}|{}".format(os.path.getmtime(path), os.path.getsize(path))
+    except OSError:
+        stamp = ""
+    text = "|".join((os.path.normcase(os.path.abspath(path)), stamp, language))
+    if (provider, model) != ("anthropic", ""):
+        text += "|{}|{}".format(provider, model)
+    return hashlib.md5(text.encode("utf-8")).hexdigest()
+
+
+def load_cache():
+    try:
+        with open(cache_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_cache(cache):
+    try:
+        path = cache_path()
+        folder = os.path.dirname(path)
+        if folder and not os.path.isdir(folder):
+            os.makedirs(folder)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False, indent=1)
+    except OSError as e:
+        print("Composer: could not save the review ({})".format(e))
+
+
+class Reviewer(QtCore.QObject):
+    """Runs the review call off the UI thread; only plain Python happens
+    there, the result comes back to the panel through a queued signal."""
+    done = QtCore.Signal(str, object, str)          # review id, review or None, error
+
+    def start(self, ident, key, image_b64, media_type, context, language,
+              provider="anthropic", model=""):
+        thread = threading.Thread(
+            target=self._run,
+            args=(ident, key, image_b64, media_type, context, language, provider, model))
+        thread.daemon = True
+        thread.start()
+
+    def _run(self, ident, key, image_b64, media_type, context, language, provider, model):
+        try:
+            # Looked up at call time, so the tests can stand in for the network.
+            review = request_review(key, image_b64, media_type, context, language,
+                                    provider, model)
+            self.done.emit(ident, review, "")
+        except Exception as e:
+            self.done.emit(ident, None, str(e))
+
+
+class GridOverlay(QtWidgets.QWidget):
+    """Transparent, click-through window kept over the viewport; it paints
+    the grids with Qt (smooth lines, any colour and width)."""
+
+    def __init__(self, main_window):
+        super(GridOverlay, self).__init__(main_window)
+        self.setObjectName(OVERLAY_NAME)
+        self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint
+                            | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self._main = main_window
+        self.items = []                     # [(grid key, colour, variant)] to draw
+        self.marks = []                     # [(u, v, to u, to v)]: objects and where they belong
+        self.pins = []                      # [(u, v, number, severity)]: issues of a review
+        self.opacity = 1.0
+        self.line_width = 1.0
+        self.divs = (4, 4)
+        self.crop = 1.0
+        self.crop_scale = 1.0
+        self._frame = (0.0, 0.0, 1.0, 1.0)
+        self._timer = QtCore.QTimer(self)
+        self._timer.setInterval(FOLLOW_INTERVAL_MS)
+        self._timer.timeout.connect(self.follow_viewport)
+
+    def set_items(self, items):
+        self.items = list(items)
+        self._show_or_hide()
+
+    def set_pins(self, pins):
+        self.pins = list(pins)
+        self._show_or_hide()
+
+    def _show_or_hide(self):
+        if self.items or self.pins:
+            self.follow_viewport()
+            self._timer.start()
+        else:
+            self._timer.stop()
+            self.hide()
+        self.update()
+
+    def set_marks(self, marks):
+        marks = list(marks)
+        if marks != self.marks:
+            self.marks = marks
+            self.update()
+
+    def follow_viewport(self):
+        """Stay exactly over the viewport as it moves or changes."""
+        index = target_viewport()
+        rect = viewport_rect(self._main, index) if index is not None else None
+        if rect is None or rect.width() < 4 or rect.height() < 4 \
+                or not self._main.isVisible() or self._main.isMinimized():
+            self.hide()
+            return
+        frame = fit_frame(rect.width(), rect.height())
+        if rect != self.geometry():
+            self.setGeometry(rect)
+        if frame != self._frame:
+            self._frame = frame
+            self.update()
+        if not self.isVisible():
+            self.show()
+
+    def paint(self, painter, frame):
+        """Draw the grids into the frame (left, top, w, h) of the painter."""
+        left, top, w, h = frame
+        if w <= 0 or h <= 0:
+            return
+        aspect = w / h
+        painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        painter.setOpacity(self.opacity)
+        painter.setBrush(Qt.NoBrush)
+        for key, color, variant in self.items:
+            if key == "crop":               # what the crop cuts off is shaded
+                x, y, cw, ch = crop_rect(aspect, self.crop, self.crop_scale)
+                outer = QtGui.QPainterPath()
+                outer.addRect(QtCore.QRectF(left, top, w, h))
+                inner = QtGui.QPainterPath()
+                inner.addRect(QtCore.QRectF(left + x * w, top + y * h, cw * w, ch * h))
+                painter.fillPath(outer.subtracted(inner), QtGui.QColor(0, 0, 0, 120))
+            for points, closed, dim in grid_shapes(key, aspect, variant, self.divs, self.crop,
+                                                   self.crop_scale):
+                pen_color = QtGui.QColor(color)
+                if dim:
+                    pen_color.setAlpha(110)
+                pen = QtGui.QPen(pen_color)
+                pen.setWidthF(self.line_width)
+                painter.setPen(pen)
+                polygon = QtGui.QPolygonF(
+                    [QtCore.QPointF(left + x * w, top + y * h) for x, y in points])
+                if closed:
+                    painter.drawPolygon(polygon)
+                else:
+                    painter.drawPolyline(polygon)
+        # Selected objects: a ring where each sits, a line to where it belongs.
+        painter.setOpacity(1.0)
+        color = QtGui.QColor(MARK_COLOR)
+        for u, v, to_u, to_v in self.marks:
+            here = QtCore.QPointF(left + u * w, top + v * h)
+            there = QtCore.QPointF(left + to_u * w, top + to_v * h)
+            for pen_color, width in ((QtGui.QColor(0, 0, 0, 150), 4.0), (color, 2.0)):
+                pen = QtGui.QPen(pen_color)
+                pen.setWidthF(width)
+                painter.setPen(pen)
+                painter.setBrush(Qt.NoBrush)
+                painter.drawLine(here, there)
+                painter.drawEllipse(here, 6.0, 6.0)
+            painter.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0, 150)))
+            painter.setBrush(color)
+            painter.drawEllipse(there, 4.0, 4.0)
+            painter.setBrush(Qt.NoBrush)
+        # Issues of the render review: numbered pins.
+        fills = {"high": "#e5484d", "medium": "#f5a524", "low": "#8b93a1"}
+        font = QtGui.QFont("Segoe UI")
+        font.setPixelSize(12)
+        font.setBold(True)
+        painter.setFont(font)
+        for u, v, number, severity in self.pins:
+            centre = QtCore.QPointF(left + u * w, top + v * h)
+            painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 230), 1.5))
+            painter.setBrush(QtGui.QColor(fills.get(severity, fills["medium"])))
+            painter.drawEllipse(centre, 11.0, 11.0)
+            painter.setPen(QtGui.QColor("#101216"))
+            painter.drawText(QtCore.QRectF(centre.x() - 11.0, centre.y() - 11.0, 22.0, 22.0),
+                             Qt.AlignCenter, str(number))
+        painter.setBrush(Qt.NoBrush)
+
+    def paintEvent(self, event):
+        # A Python exception while a QPainter is active crashes Max: always end it.
+        painter = QtGui.QPainter(self)
+        try:
+            self.paint(painter, self._frame)
+        except Exception as e:
+            print("Composer: drawing failed ({})".format(e))
+        finally:
+            painter.end()
+
+
+# ---------------------------------------------------------------------------
+# Custom title bar
+# ---------------------------------------------------------------------------
+class CustomDockWidgetTitleBar(QtWidgets.QWidget):
+    def __init__(self, parent=None):
+        super(CustomDockWidgetTitleBar, self).__init__(parent)
+        self.setObjectName("titlebar")
+        self.setFixedHeight(32)
+        self.setAutoFillBackground(True)
+        # A plain QWidget subclass ignores stylesheet backgrounds without this.
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self._collapsed = False
+
+        self.logo = QtWidgets.QLabel()
+        self.logo.setFixedSize(16, 16)
+        self.logo.setScaledContents(True)
+
+        self.titleLabel = QtWidgets.QLabel("Composer")
+        self.titleLabel.setObjectName("title")
+        self.versionLabel = QtWidgets.QLabel(VERSION)
+        self.versionLabel.setObjectName("version")
+
+        self.language_button = self._button(self.parentWidget().open_language_menu)
+        self.language_button.setObjectName("language")
+        self.language_button.setText(LANG.upper())
+        self.language_button.setToolTip(tr("Interface language"))
+        self.theme_button = self._button(self.parentWidget().toggle_theme)
+        self.minimize_button = self._button(self.parentWidget().toggle_collapsed)
+        self.close_button = self._button(self.parentWidget().close)
+        self.close_button.setObjectName("close")
+        self.close_button.setToolTip(tr("Close"))
+
+        layout = QtWidgets.QHBoxLayout(self)
+        layout.setContentsMargins(10, 0, 4, 0)
+        layout.setSpacing(6)
+        layout.addWidget(self.logo)
+        layout.addWidget(self.titleLabel)
+        layout.addWidget(self.versionLabel)
+        layout.addStretch()
+        layout.addWidget(self.language_button)
+        layout.addWidget(self.theme_button)
+        layout.addWidget(self.minimize_button)
+        layout.addWidget(self.close_button)
+
+        self.apply_theme()
+
+    def _button(self, slot):
+        button = QtWidgets.QPushButton()
+        button.setCursor(Qt.PointingHandCursor)
+        button.setFixedSize(26, 24)
+        button.setIconSize(QtCore.QSize(14, 14))
+        button.clicked.connect(slot)
+        return button
+
+    def apply_theme(self):
+        self.setStyleSheet(themed(TITLEBAR_STYLE))
+        self.logo.setPixmap(make_icon("grid", T["accent"]).pixmap(64, 64))
+        self.close_button.setIcon(make_icon("close", T["text_dim"]))
+        # The button shows the theme a click switches to.
+        dark = T["window"] == DARK["window"]
+        self.theme_button.setIcon(make_icon("sun" if dark else "moon", T["text_dim"]))
+        self.theme_button.setToolTip(
+            tr("Switch to the light theme") if dark else tr("Switch to the dark theme"))
+        self.set_collapsed(self._collapsed)
+
+    def set_collapsed(self, collapsed):
+        """Flip the minimize glyph between roll-up and roll-down."""
+        self._collapsed = collapsed
+        self.minimize_button.setIcon(
+            make_icon("plus" if collapsed else "minus", T["text_dim"]))
+        self.minimize_button.setToolTip(
+            tr("Expand panel") if collapsed else tr("Collapse panel"))
+
+
+# ---------------------------------------------------------------------------
+# The dialog of the API key: which service, the key, the model
+# ---------------------------------------------------------------------------
+DIALOG_STYLE = """
+QDialog { background-color: @window@; }
+QLabel { color: @text@; font: 12px "Segoe UI"; background: transparent; }
+QLabel#caption { color: @text_faint@; font: 11px "Segoe UI"; }
+QLineEdit, QComboBox {
+    background-color: @surface@; color: @text@;
+    border: 1px solid @border@; border-radius: 6px;
+    padding: 4px 8px; min-height: 20px; font: 12px "Segoe UI";
+    selection-background-color: @accent@; selection-color: @accent_text@;
+}
+QLineEdit:focus, QComboBox:focus { border: 1px solid @accent@; }
+QComboBox QAbstractItemView {
+    background-color: @surface@; color: @text@; border: 1px solid @border@;
+    selection-background-color: @select@; selection-color: @text@; outline: none;
+}
+QPushButton {
+    background-color: @button@; color: @text@;
+    border: 1px solid @border@; border-radius: 7px;
+    padding: 6px 16px; font: 12px "Segoe UI";
+}
+QPushButton:hover { background-color: @button_hover@; border: 1px solid @text_faint@; }
+QPushButton#primary {
+    background-color: @accent@; color: @accent_text@; border: 1px solid @accent@;
+    font: 600 12px "Segoe UI";
+}
+QPushButton#primary:hover { background-color: @accent_hover@; }
+"""
+
+
+class KeyDialog(QtWidgets.QDialog):
+    """Asks for the API key of a review service. Pasting a key picks the
+    service it looks like; the model field stays empty for the service's own."""
+
+    def __init__(self, parent, provider, key, model):
+        super(KeyDialog, self).__init__(parent)
+        self.setWindowTitle(tr("AI for render reviews"))
+        self.setStyleSheet(themed(DIALOG_STYLE))
+        self._chosen = False                # the service was picked by hand
+
+        self.provider_combo = QtWidgets.QComboBox()
+        for info in PROVIDERS:
+            self.provider_combo.addItem(info[1], info[0])
+        self.provider_combo.setCurrentIndex(PROVIDER_IDS.index(provider_info(provider)[0]))
+        self.key_edit = QtWidgets.QLineEdit(key)
+        self.key_edit.setEchoMode(QtWidgets.QLineEdit.Password)
+        self.key_edit.setMinimumWidth(320)
+        self.model_edit = QtWidgets.QLineEdit(model)
+        hint = QtWidgets.QLabel(tr("Paste the key: the service is recognised by it. "
+                                   "Leave the key empty to switch the reviews off."))
+        hint.setObjectName("caption")
+        hint.setWordWrap(True)
+
+        form = QtWidgets.QFormLayout()
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(8)
+        form.addRow(tr("API key"), self.key_edit)
+        form.addRow(tr("Service"), self.provider_combo)
+        form.addRow(tr("Model"), self.model_edit)
+
+        ok = QtWidgets.QPushButton(tr("OK"))
+        ok.setObjectName("primary")
+        ok.setDefault(True)
+        ok.clicked.connect(self.accept)
+        cancel = QtWidgets.QPushButton(tr("Cancel"))
+        cancel.clicked.connect(self.reject)
+        buttons = QtWidgets.QHBoxLayout()
+        buttons.addStretch()
+        buttons.addWidget(cancel)
+        buttons.addWidget(ok)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 12)
+        layout.setSpacing(10)
+        layout.addLayout(form)
+        layout.addWidget(hint)
+        layout.addLayout(buttons)
+
+        self.provider_combo.activated.connect(self._provider_picked)
+        self.provider_combo.currentIndexChanged.connect(self._show_default_model)
+        self.key_edit.textChanged.connect(self._key_changed)
+        self._show_default_model()
+
+    def _provider_picked(self, _index):
+        self._chosen = True
+
+    def _key_changed(self, text):
+        """A pasted key picks its service, unless one was picked by hand."""
+        provider = guess_provider(text)
+        if provider and not self._chosen:
+            self.provider_combo.setCurrentIndex(PROVIDER_IDS.index(provider))
+
+    def _show_default_model(self, _index=0):
+        self.model_edit.setPlaceholderText(tr("Leave empty for the default: {}").format(
+            provider_info(self.provider())[2]))
+
+    def provider(self):
+        return PROVIDER_IDS[max(0, self.provider_combo.currentIndex())]
+
+    def values(self):
+        """(key, service, model) as set_key() takes them."""
+        return self.key_edit.text().strip(), self.provider(), self.model_edit.text().strip()
+
+
+# ---------------------------------------------------------------------------
+# Main dock widget
+# ---------------------------------------------------------------------------
+class ComposerDockWidget(QtWidgets.QDockWidget):
+    def __init__(self, parent=None):
+        super(ComposerDockWidget, self).__init__(parent)
+        self.setWindowFlags(Qt.Tool)
+        self.setWindowTitle("Composer {}".format(VERSION))
+        self.setAttribute(Qt.WA_DeleteOnClose)
+
+        self.state = load_state()
+        self.rows = {}                      # grid key -> its widgets
+        self.overlay = GridOverlay(parent)
+        # "auto" follows the 3ds Max colour scheme; the title bar button
+        # switches to an explicit "dark" / "light" and that choice is kept.
+        self._theme_mode = load_theme_mode()
+
+        # Roll-up state (Qt::Tool windows have no real minimize -- see toggle_collapsed)
+        self._collapsed = False
+        self._expanded_size = QtCore.QSize(280, 860)
+        self._expanded_pos = None
+        self._saved_min_height = 0
+        self._saved_max_height = 16777215
+
+        self.hints = []                     # camera hints on show, see camera_hints()
+        self.hint_buttons = {}              # fix action -> its button
+        self._hint_key = None               # what the hint rows were last built from
+        self.object_hints = []              # hints for the selected objects
+        self.object_buttons = {}            # ("move", object index, "line" / "point") -> button
+        self._object_key = None
+        self._objects_note = ""             # shown when there is nothing to hint
+        self._moves = {}                    # the same keys -> (node, move), as of the last look
+        self.frame_hints = []               # the last check of the whole frame
+        self.frame_buttons = {}             # ("select", n) -> button
+        self._frame_nodes = []              # the objects of those buttons
+        self.review = None                  # the review on show, see parse_review()
+        self.review_rows = []
+        self._review_path = load_text("review_image")
+        self._review_wait = None            # id of the review being waited for
+        self._provider, self._key, self._model = load_review_account()
+        self._reviews = load_cache()        # review id -> review
+        self._reviewer = Reviewer(self)
+        self._reviewer.done.connect(self._review_done)
+        self._camera_timer = QtCore.QTimer(self)
+        self._camera_timer.setInterval(CAMERA_POLL_MS)
+        self._camera_timer.timeout.connect(self.poll)
+
+        self.initUI()
+        self.setTitleBarWidget(CustomDockWidgetTitleBar(self))
+        self.apply_theme()
+        self._push()
+        self.poll()
+        self._camera_timer.start()
+        self._sync_review()
+
+    # -- UI -----------------------------------------------------------------
+    def initUI(self):
+        root = QtWidgets.QWidget()
+        root.setObjectName("root")
+        self._root = root
+
+        main_layout = QtWidgets.QVBoxLayout(root)
+        main_layout.setContentsMargins(10, 10, 10, 8)
+        main_layout.setSpacing(8)
+
+        head = QtWidgets.QHBoxLayout()
+        heading = QtWidgets.QLabel(tr("Grids"))
+        heading.setObjectName("heading")
+        self.off_btn = QtWidgets.QPushButton(tr("All off"))
+        self.off_btn.setCursor(Qt.PointingHandCursor)
+        self.off_btn.setToolTip(tr("Take every grid off the viewport"))
+        self.off_btn.clicked.connect(self.all_off)
+        head.addWidget(heading)
+        head.addStretch()
+        head.addWidget(self.off_btn)
+        main_layout.addLayout(head)
+
+        card = QtWidgets.QFrame()
+        card.setObjectName("card")
+        rows = QtWidgets.QVBoxLayout(card)
+        rows.setContentsMargins(6, 6, 6, 6)
+        rows.setSpacing(2)
+        for key, title, _color, variants, tooltip in GRIDS:
+            rows.addLayout(self._grid_row(key, tr(title), variants, tr(tooltip)))
+            if key == "custom":
+                rows.addLayout(self._divs_row())
+            elif key == "crop":
+                rows.addLayout(self._crop_size_row())
+        main_layout.addWidget(card)
+
+        self.opacity_slider = self._slider(20, 100, self.state["opacity"], self.set_opacity)
+        self.width_slider = self._slider(1, 4, self.state["width"], self.set_width)
+        form = QtWidgets.QGridLayout()
+        form.setHorizontalSpacing(8)
+        form.setVerticalSpacing(6)
+        for line, (text, slider) in enumerate(((tr("Opacity"), self.opacity_slider),
+                                               (tr("Line"), self.width_slider))):
+            label = QtWidgets.QLabel(text)
+            label.setObjectName("caption")
+            form.addWidget(label, line, 0)
+            form.addWidget(slider, line, 1)
+        main_layout.addLayout(form)
+
+        # --- Camera hints ---
+        head = QtWidgets.QHBoxLayout()
+        heading = QtWidgets.QLabel(tr("Camera"))
+        heading.setObjectName("heading")
+        self.camera_label = QtWidgets.QLabel("")
+        self.camera_label.setObjectName("caption")
+        head.addWidget(heading)
+        head.addStretch()
+        head.addWidget(self.camera_label)
+        main_layout.addSpacing(4)
+        main_layout.addLayout(head)
+
+        card = QtWidgets.QFrame()
+        card.setObjectName("card")
+        self.hints_layout = QtWidgets.QVBoxLayout(card)
+        self.hints_layout.setContentsMargins(10, 8, 8, 8)
+        self.hints_layout.setSpacing(8)
+        main_layout.addWidget(card)
+
+        # --- Hints for the selected objects ---
+        heading = QtWidgets.QLabel(tr("Selected objects"))
+        heading.setObjectName("heading")
+        main_layout.addSpacing(4)
+        main_layout.addWidget(heading)
+
+        card = QtWidgets.QFrame()
+        card.setObjectName("card")
+        self.objects_layout = QtWidgets.QVBoxLayout(card)
+        self.objects_layout.setContentsMargins(10, 8, 8, 8)
+        self.objects_layout.setSpacing(8)
+        main_layout.addWidget(card)
+
+        # --- The frame as a whole: on demand, it walks the scene ---
+        head = QtWidgets.QHBoxLayout()
+        heading = QtWidgets.QLabel(tr("Whole frame"))
+        heading.setObjectName("heading")
+        self.frame_btn = self._mini_button(
+            tr("Check"), self.check_frame,
+            tr("Look through the scene for objects the frame cuts or touches,\n"
+               "and at how they weigh left against right"))
+        head.addWidget(heading)
+        head.addStretch()
+        head.addWidget(self.frame_btn)
+        main_layout.addSpacing(4)
+        main_layout.addLayout(head)
+
+        card = QtWidgets.QFrame()
+        card.setObjectName("card")
+        self.frame_layout = QtWidgets.QVBoxLayout(card)
+        self.frame_layout.setContentsMargins(10, 8, 8, 8)
+        self.frame_layout.setSpacing(8)
+        main_layout.addWidget(card)
+
+        # --- Review of a finished render (needs the user's own API key) ---
+        head = QtWidgets.QHBoxLayout()
+        heading = QtWidgets.QLabel(tr("Render review"))
+        heading.setObjectName("heading")
+        self.key_btn = self._mini_button(tr("API key…"), self.ask_key)
+        head.addWidget(heading)
+        head.addStretch()
+        head.addWidget(self.key_btn)
+        main_layout.addSpacing(4)
+        main_layout.addLayout(head)
+
+        self.review_tools = QtWidgets.QWidget()
+        tools = QtWidgets.QGridLayout(self.review_tools)
+        tools.setContentsMargins(0, 0, 0, 0)
+        tools.setHorizontalSpacing(6)
+        tools.setVerticalSpacing(6)
+        self.image_label = QtWidgets.QLabel("")
+        self.image_label.setObjectName("caption")
+        self.image_btn = self._mini_button(
+            tr("Choose…"), self.choose_render, tr("Pick the rendered picture to review"))
+        self.review_btn = self._mini_button(
+            tr("Review"), self.start_review,
+            tr("Send this picture to the AI service for a review of its composition.\n"
+               "It is billed to your API key; a review already made is shown again for free."))
+        self.language_combo = QtWidgets.QComboBox()
+        self.language_combo.addItems(list(LANGUAGES))
+        self.language_combo.setCurrentText(load_language())
+        self.language_combo.setToolTip(tr("Language of the review"))
+        self.language_combo.currentTextChanged.connect(self._language_changed)
+        self.pins_btn = self._mini_button(
+            tr("Pins"), None,
+            tr("Show the issues of the review as numbered pins over the viewport"))
+        self.pins_btn.setCheckable(True)
+        self.pins_btn.setChecked(load_text("review_pins") != "off")
+        self.pins_btn.toggled.connect(self._pins_toggled)
+        tools.addWidget(self.image_label, 0, 0, 1, 2)
+        tools.addWidget(self.image_btn, 0, 2)
+        tools.addWidget(self.review_btn, 1, 0)
+        tools.addWidget(self.language_combo, 1, 1)
+        tools.addWidget(self.pins_btn, 1, 2)
+        tools.setColumnStretch(1, 1)
+        main_layout.addWidget(self.review_tools)
+
+        card = QtWidgets.QFrame()
+        card.setObjectName("card")
+        self.review_layout = QtWidgets.QVBoxLayout(card)
+        self.review_layout.setContentsMargins(10, 8, 8, 8)
+        self.review_layout.setSpacing(8)
+        main_layout.addWidget(card)
+
+        main_layout.addStretch()
+        self.status_label = QtWidgets.QLabel("")
+        self.status_label.setObjectName("status")
+        self.status_label.setWordWrap(True)
+        main_layout.addWidget(self.status_label)
+
+        # The panel is taller than many screens once a review is in: it scrolls.
+        scroll = QtWidgets.QScrollArea()
+        scroll.setObjectName("scroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(root)
+        self._scroll = scroll
+        self.setWidget(scroll)
+        self.setMinimumSize(270, 420)
+        self.resize(300, 860)
+
+    def _mini_button(self, text, slot, tooltip=""):
+        button = QtWidgets.QPushButton(text)
+        button.setObjectName("mini")
+        button.setCursor(Qt.PointingHandCursor)
+        if tooltip:
+            button.setToolTip(tooltip)
+        if slot is not None:
+            button.clicked.connect(slot)
+        return button
+
+    def _grid_row(self, key, title, variants, tooltip):
+        grid = self.state["grids"][key]
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(6)
+
+        swatch = QtWidgets.QPushButton()
+        swatch.setFixedSize(18, 18)
+        swatch.setCursor(Qt.PointingHandCursor)
+        swatch.setToolTip(tr("Colour of the lines"))
+        swatch.clicked.connect(lambda _=False, k=key: self.pick_color(k))
+
+        toggle = QtWidgets.QPushButton(title)
+        toggle.setObjectName("row")
+        toggle.setCheckable(True)
+        toggle.setChecked(grid["on"])
+        toggle.setCursor(Qt.PointingHandCursor)
+        toggle.setToolTip(tooltip)
+        toggle.toggled.connect(lambda on, k=key: self.set_grid(k, on))
+
+        row.addWidget(swatch)
+        row.addWidget(toggle, 1)
+        widgets = {"swatch": swatch, "toggle": toggle, "flip": None}
+        if variants > 1:
+            flip = QtWidgets.QPushButton()
+            flip.setObjectName("flat")
+            flip.setCursor(Qt.PointingHandCursor)
+            flip.setIconSize(QtCore.QSize(16, 16))
+            flip.setToolTip(tr("Flip"))
+            flip.clicked.connect(lambda _=False, k=key: self.next_variant(k))
+            row.addWidget(flip)
+            widgets["flip"] = flip
+        if key == "crop":
+            self.crop_combo = QtWidgets.QComboBox()
+            self.crop_combo.addItems([name for name, _ratio in CROPS])
+            self.crop_combo.setCurrentText(self.state["crop"])
+            self.crop_combo.setToolTip(tr("Format the frame is cropped to"))
+            self.crop_combo.currentTextChanged.connect(self.set_crop)
+            row.addWidget(self.crop_combo)
+        self.rows[key] = widgets
+        return row
+
+    def _divs_row(self):
+        row = QtWidgets.QHBoxLayout()
+        row.setContentsMargins(24, 0, 0, 4)
+        row.setSpacing(6)
+        self.div_spins = []
+        for axis, text in enumerate(("X", "Y")):
+            label = QtWidgets.QLabel(text)
+            label.setObjectName("caption")
+            spin = QtWidgets.QSpinBox()
+            spin.setRange(0, 99)
+            spin.setValue(self.state["divs"][axis])
+            spin.setToolTip(tr("Lines across the width") if axis == 0
+                            else tr("Lines across the height"))
+            spin.valueChanged.connect(lambda _value, s=self: s._divs_changed())
+            row.addWidget(label)
+            row.addWidget(spin, 1)
+            self.div_spins.append(spin)
+        return row
+
+    def _crop_size_row(self):
+        """Under the crop: how large it is. Making it smaller shows how the
+        shot would look cropped in (or with the camera moved closer)."""
+        row = QtWidgets.QHBoxLayout()
+        row.setContentsMargins(24, 0, 0, 4)
+        row.setSpacing(6)
+        label = QtWidgets.QLabel(tr("Size"))
+        label.setObjectName("caption")
+        self.crop_slider = self._slider(CROP_MIN, 100, self.state["crop_scale"],
+                                        self.set_crop_scale)
+        self.crop_slider.setToolTip(
+            tr("Size of the crop: make it smaller to see how the shot could be cropped in"))
+        self.crop_size_label = QtWidgets.QLabel("{}%".format(self.state["crop_scale"]))
+        self.crop_size_label.setObjectName("caption")
+        self.crop_size_label.setMinimumWidth(34)
+        self.crop_size_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        row.addWidget(label)
+        row.addWidget(self.crop_slider, 1)
+        row.addWidget(self.crop_size_label)
+        return row
+
+    # -- Interface language -------------------------------------------------
+    def open_language_menu(self):
+        """Title bar button: the languages of the panel."""
+        menu = QtWidgets.QMenu(self)
+        menu.setStyleSheet(themed(MENU_STYLE))
+        for code, name in UI_LANGUAGES:
+            action = menu.addAction(name)
+            action.setCheckable(True)
+            action.setChecked(code == LANG)
+            action.triggered.connect(lambda _=False, c=code: self.set_ui_language(c))
+        self._language_menu = menu          # kept: a menu without an owner is collected
+        button = self.titleBarWidget().language_button
+        menu.popup(button.mapToGlobal(QtCore.QPoint(0, button.height())))
+
+    def set_ui_language(self, code):
+        """Switch the language of the panel: every text is made when the
+        panel is built, so the panel is opened anew where it stands."""
+        if code == LANG or code not in dict(UI_LANGUAGES):
+            return
+        save_text("ui_language", code)
+        QtCore.QTimer.singleShot(0, main)
+
+    def _slider(self, low, high, value, slot):
+        slider = QtWidgets.QSlider(Qt.Horizontal)
+        slider.setRange(low, high)
+        slider.setValue(value)
+        slider.valueChanged.connect(slot)
+        return slider
+
+    def apply_theme(self):
+        """Pick the palette (the user's choice, else the one matching the
+        3ds Max UI) and restyle everything."""
+        if self._theme_mode in ("dark", "light"):
+            dark = self._theme_mode == "dark"
+        else:
+            dark = max_is_dark()
+        T.clear()
+        T.update(DARK if dark else LIGHT)
+        self.setStyleSheet(themed("QDockWidget { background-color: @window@; }"))
+        self._scroll.setStyleSheet(themed(STYLESHEET))
+        for key in GRID_KEYS:
+            self._paint_swatch(key)
+            flip = self.rows[key]["flip"]
+            if flip is not None:
+                flip.setIcon(make_icon("flip", T["text_dim"]))
+        title_bar = self.titleBarWidget()
+        if title_bar is not None:
+            title_bar.apply_theme()
+        self._hint_key = None               # the dots of the hints are themed too
+        self._object_key = None
+        self.poll()
+        self._fill_frame()
+        self._fill_review()
+
+    def _paint_swatch(self, key):
+        self.rows[key]["swatch"].setStyleSheet(
+            "QPushButton {{ background-color: {}; border: 1px solid {}; border-radius: 4px;"
+            " padding: 0; min-width: 0; }}".format(self.state["grids"][key]["color"], T["border"]))
+
+    def toggle_theme(self):
+        """Title bar button: switch between the dark and the light palette."""
+        dark_now = T["window"] == DARK["window"]
+        self._theme_mode = "light" if dark_now else "dark"
+        save_theme_mode(self._theme_mode)
+        self.apply_theme()
+
+    def showEvent(self, event):
+        super(ComposerDockWidget, self).showEvent(event)
+        round_window_corners(self)
+
+    def toggle_collapsed(self):
+        """Roll the panel up into its title bar and back.
+
+        A floating QDockWidget is a Qt::Tool window, which has no real minimize
+        button, so collapsing to the title bar is the workable equivalent.
+        """
+        body = self.widget()
+        if body is None:
+            return
+        title_bar = self.titleBarWidget()
+        bar_height = title_bar.height() if title_bar is not None else 32
+
+        if self._collapsed:
+            body.show()
+            self.setMinimumHeight(self._saved_min_height)
+            self.setMaximumHeight(self._saved_max_height)
+            self.resize(self._expanded_size)
+            if self._expanded_pos is not None:
+                self.move(self._expanded_pos)
+            self._collapsed = False
+        else:
+            self._expanded_size = self.size()
+            self._expanded_pos = self.pos()
+            self._saved_min_height = self.minimumHeight()
+            self._saved_max_height = self.maximumHeight()
+            body.hide()
+            # Fixing both bounds forces the window to shrink to the bar itself.
+            self.setMinimumHeight(bar_height)
+            self.setMaximumHeight(bar_height)
+            self.resize(self.width(), bar_height)
+            self._snap_to_main_bottom()
+            self._collapsed = True
+
+        if title_bar is not None:
+            title_bar.set_collapsed(self._collapsed)
+
+    def _snap_to_main_bottom(self):
+        """Park the collapsed bar on the bottom edge of the Max main window."""
+        main_win = self.parentWidget()
+        if main_win is None:
+            return
+        area = main_win.frameGeometry()
+        frame = self.frameGeometry()
+        y = area.bottom() - frame.height() + 1
+        right_limit = max(area.left(), area.right() - frame.width() + 1)
+        x = min(max(self.x(), area.left()), right_limit)
+        self.move(x, y)
+
+    # -- Grids --------------------------------------------------------------
+    def set_grid(self, key, on):
+        """Put a grid on the viewport or take it off."""
+        self.state["grids"][key]["on"] = bool(on)
+        toggle = self.rows[key]["toggle"]
+        if toggle.isChecked() != bool(on):
+            toggle.blockSignals(True)
+            toggle.setChecked(bool(on))
+            toggle.blockSignals(False)
+        self._push()
+
+    def all_off(self):
+        for key in GRID_KEYS:
+            self.set_grid(key, False)
+
+    def next_variant(self, key):
+        """Flip button of a grid: the next of its orientations."""
+        count = dict((g[0], g[3]) for g in GRIDS)[key]
+        grid = self.state["grids"][key]
+        grid["variant"] = (grid["variant"] + 1) % count
+        self._push()
+
+    def set_color(self, key, color):
+        self.state["grids"][key]["color"] = QtGui.QColor(color).name()
+        self._paint_swatch(key)
+        self._push()
+
+    def pick_color(self, key):
+        title = dict((g[0], g[1]) for g in GRIDS)[key]
+        color = QtWidgets.QColorDialog.getColor(
+            QtGui.QColor(self.state["grids"][key]["color"]), self, tr(title))
+        if color.isValid():
+            self.set_color(key, color)
+
+    def _divs_changed(self):
+        self.state["divs"] = [spin.value() for spin in self.div_spins]
+        self._push()
+
+    def set_divs(self, x, y):
+        self.div_spins[0].setValue(int(x))
+        self.div_spins[1].setValue(int(y))
+
+    def set_crop(self, name):
+        if name in dict(CROPS):
+            self.state["crop"] = name
+            if self.crop_combo.currentText() != name:
+                self.crop_combo.setCurrentText(name)
+            self._push()
+
+    def set_crop_scale(self, value):
+        """Size of the crop, in percent of the largest one that fits."""
+        value = min(100, max(CROP_MIN, int(value)))
+        self.state["crop_scale"] = value
+        self.crop_size_label.setText("{}%".format(value))
+        if self.crop_slider.value() != value:
+            self.crop_slider.setValue(value)
+        self._push()
+
+    def set_opacity(self, value):
+        self.state["opacity"] = int(value)
+        self._push()
+
+    def set_width(self, value):
+        self.state["width"] = int(value)
+        self._push()
+
+    def _push(self):
+        """Hand the state to the overlay and remember it."""
+        overlay = self.overlay
+        overlay.opacity = self.state["opacity"] / 100.0
+        overlay.line_width = float(self.state["width"])
+        overlay.divs = tuple(self.state["divs"])
+        overlay.crop = dict(CROPS)[self.state["crop"]]
+        overlay.crop_scale = self.state["crop_scale"] / 100.0
+        items = [(key, self.state["grids"][key]["color"], self.state["grids"][key]["variant"])
+                 for key in GRID_KEYS if self.state["grids"][key]["on"]]
+        if items:
+            show_safe_frame()
+        overlay.set_items(items)
+        save_state(self.state)
+        if items:
+            if LANG == "en":                # the one text that needs a plural
+                self.set_status("{} on the viewport".format(
+                    "1 grid" if len(items) == 1 else "{} grids".format(len(items))))
+            else:
+                self.set_status(tr("Grids on the viewport: {}").format(len(items)))
+        else:
+            self.set_status(tr("Pick a grid to draw it over the viewport"))
+        self.poll_objects()                 # other grids, other lines to put things on
+
+    def set_status(self, text, warn=False):
+        self.status_label.setStyleSheet(
+            "color: {};".format(T["warn"] if warn else T["text_faint"]))
+        self.status_label.setText(text)
+
+    # -- Camera hints -------------------------------------------------------
+    def poll_camera(self):
+        """Look at the camera of the viewport again; the rows are only
+        rebuilt when what they say has changed."""
+        try:
+            cam = view_camera()
+            info = read_camera(cam) if cam is not None else None
+        except Exception as e:              # e.g. the camera was deleted meanwhile
+            print("Composer: could not read the camera ({})".format(e))
+            info = None
+        hints = camera_hints(info) if info else []
+        name = info["name"] if info else ""
+        key = (name, tuple((h["key"], h["level"], h["text"]) for h in hints))
+        if key == self._hint_key:
+            return
+        self._hint_key = key
+        self.hints = hints
+        self.camera_label.setText(name)
+        self.hint_buttons = self._fill_rows(
+            self.hints_layout, hints, tr("Look through a camera to get hints for it"))
+
+    def poll(self):
+        self.poll_camera()
+        self.poll_objects()
+
+    def _look_at_objects(self):
+        """(hints, marks for the viewport, moves of the fix buttons, note
+        for when there are no hints) for what is selected now."""
+        grids = self.state["grids"]
+        lines, points = [], []
+        view = read_view()
+        if view is not None:
+            for key in GRID_KEYS:
+                if grids[key]["on"]:
+                    xs, pts = grid_targets(key, view["aspect"], grids[key]["variant"],
+                                           self.state["divs"])
+                    lines += xs
+                    points += pts
+        if not lines and not points and not any(grids[key]["on"] for key in GRID_KEYS):
+            return [], [], {}, tr("Turn a grid on to see where things belong on it")
+        if view is None:
+            return [], [], {}, tr("Make the camera view the active one to place objects")
+        if not lines and not points:
+            return [], [], {}, tr("This grid has no lines or points to put things on")
+        nodes = subjects()
+        if not nodes:
+            return [], [], {}, tr("Select an object to see where it sits on the grid")
+        if len(nodes) > MAX_SUBJECTS:
+            return [], [], {}, tr("Select up to {} objects").format(MAX_SUBJECTS)
+        hints, marks, moves = [], [], {}
+        for index, node in enumerate(nodes):
+            corners = world_corners(node)
+            anchor = tuple(sum(c[i] for c in corners) / 8.0 for i in range(3))
+            place = placement(view, corners, anchor, lines, points)
+            name = str(node.name)
+            if place is None:
+                hints.append({"key": "object{}".format(index), "level": "info", "fixes": [],
+                              "text": tr("{} is behind the camera").format(name)})
+                continue
+            hints.append(object_hint(index, name, view, place, format_length))
+            u, v = place["centre"]
+            for kind in ("line", "point"):
+                found = place[kind]
+                if found is None or found[1] is None or is_still(found[1]):
+                    continue
+                moves[("move", index, kind)] = (node, found[1])
+                marks.append((u, v, found[0], v) if kind == "line"
+                             else (u, v, found[0][0], found[0][1]))
+        return hints, marks, moves, ""
+
+    def poll_objects(self):
+        """Look at the selection again; like the camera rows, these are only
+        rebuilt when what they say has changed."""
+        try:
+            hints, marks, moves, note = self._look_at_objects()
+        except Exception as e:              # e.g. an object was deleted meanwhile
+            print("Composer: could not read the selection ({})".format(e))
+            hints, marks, moves = [], [], {}
+            note = tr("Select an object to see where it sits on the grid")
+        self._moves = moves
+        self.overlay.set_marks(marks)
+        key = (note, tuple((h["key"], h["level"], h["text"]) for h in hints))
+        if key == self._object_key:
+            return
+        self._object_key = key
+        self._objects_note = note
+        self.object_hints = hints
+        self.object_buttons = self._fill_rows(self.objects_layout, hints, note)
+
+    def _fill_rows(self, layout, hints, empty_text):
+        """Put hint rows into a card; returns {fix action: its button}."""
+        while layout.count():
+            item = layout.takeAt(0)
+            if item.widget() is not None:
+                item.widget().hide()
+                item.widget().deleteLater()
+        registry = {}
+        if not hints:
+            empty = QtWidgets.QLabel(empty_text)
+            empty.setObjectName("caption")
+            empty.setWordWrap(True)
+            layout.addWidget(empty)
+            return registry
+        colors = {"ok": T["ok"], "warn": T["warn"], "info": T["text_faint"], "bad": T["danger"]}
+        for hint in hints:
+            row = QtWidgets.QWidget()
+            grid = QtWidgets.QGridLayout(row)
+            grid.setContentsMargins(0, 0, 0, 0)
+            grid.setHorizontalSpacing(8)
+            grid.setVerticalSpacing(4)
+            dot = QtWidgets.QLabel()
+            dot.setFixedSize(8, 8)
+            dot.setStyleSheet("background-color: {}; border-radius: 4px;".format(
+                colors[hint["level"]]))
+            text = QtWidgets.QLabel(hint["text"])
+            text.setWordWrap(True)
+            grid.addWidget(dot, 0, 0, Qt.AlignTop)
+            grid.addWidget(text, 0, 1)
+            grid.setColumnStretch(1, 1)
+            grid.setRowMinimumHeight(0, 16)
+            dot.setContentsMargins(0, 0, 0, 0)
+            if hint["fixes"]:
+                buttons = QtWidgets.QHBoxLayout()
+                buttons.setSpacing(6)
+                for label, action in hint["fixes"]:
+                    button = QtWidgets.QPushButton(tr(label))
+                    button.setObjectName("mini")
+                    button.setCursor(Qt.PointingHandCursor)
+                    if action in FIX_LABELS:
+                        tip = tr("{} (Ctrl+Z takes it back)").format(
+                            tr(FIX_LABELS[action]).capitalize())
+                    elif action[0] == "select":
+                        tip = tr("Select this object in the scene")
+                    else:
+                        tip = tr("Move it along the floor (Ctrl+Z takes it back)")
+                    button.setToolTip(tip)
+                    button.clicked.connect(lambda _=False, a=action: self.fix(a))
+                    buttons.addWidget(button)
+                    registry[action] = button
+                buttons.addStretch()
+                grid.addLayout(buttons, 1, 1)
+            layout.addWidget(row)
+        return registry
+
+    def move_object(self, action):
+        """A "To line" / "To point" button: the move is the one worked out
+        at the last look, so it is what the hint says."""
+        found = self._moves.get(action)
+        try:
+            if found is None or not rt.isValidNode(found[0]):
+                self.set_status(tr("Nothing to move here"), warn=True)
+            else:
+                move_node(found[0], found[1])
+                self.set_status(tr("Moved {}. Ctrl+Z takes it back").format(found[0].name))
+        except Exception as e:
+            self.set_status(tr("Could not move it: {}").format(e), warn=True)
+        self.poll()
+
+    def fix(self, action):
+        """A fix button of a hint."""
+        if not isinstance(action, str):
+            if action[0] == "select":
+                self.select_found(action[1])
+            else:
+                self.move_object(action)
+            return
+        try:
+            cam = view_camera()
+            if cam is None or not fix_camera(cam, action):
+                self.set_status(tr("Nothing to fix here"), warn=True)
+            else:
+                self.set_status(tr("Done: {}. Ctrl+Z takes it back").format(
+                    tr(FIX_LABELS[action])))
+        except Exception as e:
+            self.set_status(tr("Could not {}: {}").format(tr(FIX_LABELS[action]), e), warn=True)
+        self.poll_camera()
+
+    # -- The frame as a whole -----------------------------------------------
+    def check_frame(self):
+        """The Check button: walk the scene once and say what the edges of
+        the frame cut and how the objects weigh. Not done on the timer: a
+        big scene has many thousands of objects."""
+        try:
+            view = read_view()
+            if view is None:
+                self.frame_hints, self._frame_nodes = [], []
+                self._fill_frame(tr("Make the camera view the active one to check the frame"))
+                return
+            items, nodes = frame_items(view)
+            self.frame_hints, picks = frame_check(items)
+            self._frame_nodes = [nodes[index] for index in picks]
+            self._fill_frame(tr("No objects in view"))
+            self.set_status(tr("Frame checked: {} objects in view").format(len(items)))
+        except Exception as e:
+            self.frame_hints, self._frame_nodes = [], []
+            self._fill_frame()
+            self.set_status(tr("Could not check the frame: {}").format(e), warn=True)
+
+    def _fill_frame(self, note=""):
+        self.frame_buttons = self._fill_rows(
+            self.frame_layout, self.frame_hints,
+            note or tr("Press Check to see what the frame cuts and how it is balanced"))
+
+    def select_found(self, number):
+        """The Select button of an object the check found."""
+        try:
+            node = self._frame_nodes[number]
+            if not rt.isValidNode(node):
+                self.set_status(tr("That object is gone, check again"), warn=True)
+                return
+            rt.select(node)
+            rt.redrawViews()
+            self.set_status(tr("Selected {}").format(node.name))
+        except Exception as e:
+            self.set_status(tr("Could not select it: {}").format(e), warn=True)
+        self.poll()
+
+    # -- Render review ------------------------------------------------------
+    def ask_key(self):
+        """The API key is typed here, kept in the settings of this computer
+        and only ever sent to the service it belongs to."""
+        dialog = KeyDialog(self, self._provider, self._key, self._model)
+        run = getattr(dialog, "exec_", None) or dialog.exec     # PySide2 / PySide6
+        if run():
+            self.set_key(*dialog.values())
+
+    def set_key(self, key, provider=None, model=None):
+        """Take an API key. Without a service named, it is the one the key
+        looks like, else the one in use; without a model, the service's own."""
+        self._key = (key or "").strip()
+        if provider not in PROVIDER_IDS:
+            provider = guess_provider(self._key) or self._provider
+        if model is None:                   # keep a model the user chose for this service
+            model = self._model if provider == self._provider else ""
+        self._provider, self._model = provider, (model or "").strip()
+        save_text("review_key", self._key)
+        save_text("review_provider", self._provider)
+        save_text("review_model", self._model)
+        self._sync_review()
+        self.set_status(tr("API key saved") if self._key else tr("API key removed"))
+
+    def review_model(self):
+        """The model reviews are asked of: the user's, else the service's own."""
+        return self._model or provider_info(self._provider)[2]
+
+    def default_render(self):
+        """The picture to review until one is chosen: the render output of
+        the scene, when it is a file that exists."""
+        try:
+            path = str(rt.rendOutputFilename or "")
+        except Exception:
+            path = ""
+        return path if path and os.path.isfile(path) else ""
+
+    def choose_render(self):
+        start = os.path.dirname(self._review_path or self.default_render())
+        path, _filter = QtWidgets.QFileDialog.getOpenFileName(
+            self, tr("Render to review"), start, IMAGE_FILTER)
+        if path:
+            self.set_render(path)
+
+    def set_render(self, path):
+        self._review_path = os.path.normpath(path) if path else ""
+        save_text("review_image", self._review_path)
+        self._sync_review()
+
+    def _language_changed(self, language):
+        save_text("review_language", language)
+        self._sync_review()
+
+    def _pins_toggled(self, on):
+        save_text("review_pins", "on" if on else "off")
+        self._show_pins()
+
+    def _sync_review(self):
+        """Bring the review block in line with the key, the picture and the
+        language: a review already made for them is on show at once."""
+        has_key = bool(self._key)
+        self.review_tools.setVisible(has_key)
+        self.key_btn.setText(tr("API key…") if not has_key else tr("Key"))
+        self.key_btn.setToolTip(
+            tr("Enter an API key to switch render reviews on") if not has_key
+            else "{} · {}\n{}".format(provider_info(self._provider)[1], self.review_model(),
+                                      tr("Change or remove the API key")))
+        if not self._review_path:
+            self._review_path = self.default_render()
+        path = self._review_path
+        name = os.path.basename(path)
+        self.image_label.setText(
+            (name if len(name) <= 30 else name[:14] + "…" + name[-14:])
+            or tr("No picture chosen"))
+        self.image_label.setToolTip(path)
+        waiting = self._review_wait is not None
+        self.review_btn.setEnabled(has_key and bool(path) and os.path.isfile(path) and not waiting)
+        self.review_btn.setText(tr("Reviewing…") if waiting else tr("Review"))
+        known = self._reviews.get(self._review_id(path)) if has_key and path else None
+        self.review = known if isinstance(known, dict) else None
+        self._fill_review()
+
+    def _review_id(self, path):
+        return review_id(path, self.language_combo.currentText(), self._provider, self._model)
+
+    def _fill_review(self):
+        if not self._key:
+            note = tr("Optional: add an API key of Claude, ChatGPT, Gemini, Grok or OpenRouter "
+                      "and a finished render gets a deep review of its composition here. "
+                      "Everything above works without it.")
+        elif self._review_wait is not None:
+            note = tr("Reviewing the picture, this can take a minute…")
+        elif not self._review_path:
+            note = tr("Choose a rendered picture to review")
+        else:
+            note = tr("Press Review to send this picture")
+        self.review_rows = review_rows(self.review) if self.review else []
+        self._fill_rows(self.review_layout, self.review_rows, note)
+        self._show_pins()
+
+    def _show_pins(self):
+        pins = []
+        if self.review and self.pins_btn.isChecked():
+            pins = [(issue["x"], issue["y"], index + 1, issue["severity"])
+                    for index, issue in enumerate(self.review["issues"])]
+        self.overlay.set_pins(pins)
+
+    def start_review(self):
+        """Send the chosen picture; the answer arrives in _review_done."""
+        path = self._review_path
+        if not self._key or self._review_wait is not None:
+            return
+        language = self.language_combo.currentText()
+        try:
+            if not path or not os.path.isfile(path):
+                raise ReviewError(tr("Review: the picture is not there any more."))
+            image_b64, media_type, size = encode_image(path)
+        except ReviewError as e:
+            self.set_status(str(e), warn=True)
+            return
+        grids = [g[1] for g in GRIDS if self.state["grids"][g[0]]["on"] and g[0] != "crop"]
+        context = review_context(size[0], size[1], [h["text"] for h in self.hints], grids)
+        self._review_wait = self._review_id(path)
+        self._reviewer.start(self._review_wait, self._key, image_b64, media_type,
+                             context, language, self._provider, self._model)
+        self._sync_review()
+        self.set_status(tr("Picture sent for review"))
+
+    def _review_done(self, ident, review, error):
+        if ident != self._review_wait:
+            return
+        self._review_wait = None
+        if review is None:
+            self.set_status(error or tr("Review: no answer."), warn=True)
+        else:
+            self._reviews[ident] = review
+            save_cache(self._reviews)
+            self.set_status(tr("Review ready: {}/10").format(review["score"]))
+        self._sync_review()
+
+    def closeEvent(self, event):
+        self._camera_timer.stop()
+        self._review_wait = None
+        self.overlay.set_pins([])
+        self.overlay.set_items([])
+        self.overlay.deleteLater()
+        save_state(self.state)
+        save_geometry(self)
+        super(ComposerDockWidget, self).closeEvent(event)
+
+
+# ---------------------------------------------------------------------------
+# Settings kept between sessions: grids, window position, theme
+# ---------------------------------------------------------------------------
+def _settings():
+    # COMPOSER_SETTINGS lets the tests use a store of their own instead of
+    # overwriting the user's.
+    return QtCore.QSettings("AD Tools", os.environ.get("COMPOSER_SETTINGS", "Composer"))
+
+
+def default_state():
+    return {
+        "grids": dict((key, {"on": False, "color": color, "variant": 0})
+                      for key, _title, color, _variants, _tip in GRIDS),
+        "divs": [4, 4], "crop": "1:1", "crop_scale": 100, "opacity": 100, "width": 1,
+    }
+
+
+def load_state():
+    """The saved state laid over the defaults, so a grid added in a later
+    version or a damaged value never breaks the panel."""
+    state = default_state()
+    try:
+        saved = json.loads(str(_settings().value("state") or "{}"))
+    except Exception:
+        saved = {}
+    if not isinstance(saved, dict):
+        return state
+    variants = dict((g[0], g[3]) for g in GRIDS)
+    grids = saved.get("grids")
+    for key in GRID_KEYS:
+        item = grids.get(key) if isinstance(grids, dict) else None
+        if not isinstance(item, dict):
+            continue
+        state["grids"][key]["on"] = item.get("on") is True
+        color = QtGui.QColor(str(item.get("color", "")))
+        if color.isValid():
+            state["grids"][key]["color"] = color.name()
+        try:
+            state["grids"][key]["variant"] = int(item.get("variant", 0)) % variants[key]
+        except (TypeError, ValueError):
+            pass
+    try:
+        divs = [min(99, max(0, int(v))) for v in saved.get("divs", [])]
+        if len(divs) == 2:
+            state["divs"] = divs
+        state["opacity"] = min(100, max(20, int(saved.get("opacity", 100))))
+        state["width"] = min(4, max(1, int(saved.get("width", 1))))
+        state["crop_scale"] = min(100, max(CROP_MIN, int(saved.get("crop_scale", 100))))
+    except (TypeError, ValueError):
+        pass
+    if saved.get("crop") in dict(CROPS):
+        state["crop"] = saved["crop"]
+    return state
+
+
+def save_state(state):
+    try:
+        _settings().setValue("state", json.dumps(state))
+    except Exception as e:
+        print("Composer: could not save the grids ({})".format(e))
+
+
+def load_text(key):
+    try:
+        return str(_settings().value(key) or "")
+    except Exception:
+        return ""
+
+
+def save_text(key, value):
+    try:
+        _settings().setValue(key, value)
+    except Exception as e:
+        print("Composer: could not save a setting ({})".format(e))
+
+
+def load_review_account():
+    """(service, API key, model) of the render reviews. A key saved by a
+    version that only knew Claude is taken over as a Claude key."""
+    key = load_text("review_key")
+    provider = load_text("review_provider")
+    if not key and not provider:
+        key = load_text("anthropic_key")
+    if provider not in PROVIDER_IDS:
+        provider = "anthropic"
+    return provider, key, load_text("review_model")
+
+
+def system_language():
+    """Name of the language of Windows, as in LANGUAGES ('' when unknown)."""
+    try:
+        return str(QtCore.QLocale.languageToString(QtCore.QLocale.system().language()))
+    except Exception:
+        return ""
+
+
+def load_ui_language():
+    """Language of the panel: the one chosen in it, else the one of Windows
+    when the panel has it, else English."""
+    saved = load_text("ui_language")
+    if saved in dict(UI_LANGUAGES):
+        return saved
+    return {"Russian": "ru", "Ukrainian": "uk"}.get(system_language(), "en")
+
+
+def load_language():
+    """Language of the reviews: the one chosen, else the one of the panel."""
+    saved = load_text("review_language")
+    if saved in LANGUAGES:
+        return saved
+    return {"ru": "Russian", "uk": "Ukrainian"}.get(LANG, "English")
+
+
+def load_theme_mode():
+    try:
+        mode = _settings().value("theme")
+    except Exception:
+        mode = None
+    return mode if mode in ("dark", "light") else "auto"
+
+
+def save_theme_mode(mode):
+    try:
+        _settings().setValue("theme", mode)
+    except Exception as e:
+        print("Composer: could not save the theme ({})".format(e))
+
+
+def round_window_corners(widget):
+    """Ask Windows 11 to round the corners of the floating panel
+    (DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2)."""
+    try:
+        import ctypes
+        preference = ctypes.c_int(2)
+        return ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            ctypes.c_void_p(int(widget.window().winId())), 33,
+            ctypes.byref(preference), ctypes.sizeof(preference))
+    except Exception:
+        return None
+
+
+def save_geometry(widget):
+    try:
+        collapsed = widget._collapsed
+        size = widget._expanded_size if collapsed else widget.size()
+        pos = widget._expanded_pos if collapsed and widget._expanded_pos else widget.pos()
+        settings = _settings()
+        settings.setValue("size", size)
+        settings.setValue("pos", pos)
+    except Exception as e:
+        print("Composer: could not save window position ({})".format(e))
+
+
+def restore_geometry(widget):
+    try:
+        settings = _settings()
+        size = settings.value("size")
+        pos = settings.value("pos")
+        if isinstance(size, QtCore.QSize) and size.isValid():
+            widget.resize(size)
+        if isinstance(pos, QtCore.QPoint):
+            target = QtCore.QRect(pos, widget.size())
+            for screen in QtGui.QGuiApplication.screens():
+                if screen.availableGeometry().intersects(target):
+                    widget.move(pos)
+                    break
+    except Exception as e:
+        print("Composer: could not restore window position ({})".format(e))
+
+
+composer = None
+
+
+def main():
+    global composer, LANG
+    try:
+        LANG = load_ui_language()
+        main_window = qtmax.GetQMaxMainWindow()
+        # Running the script again re-creates the module globals, so look the
+        # previous panel up in Qt instead of trusting a Python variable.
+        for old in main_window.findChildren(QtWidgets.QDockWidget, OBJECT_NAME):
+            try:
+                old.close()
+            except Exception:
+                pass
+        for old in main_window.findChildren(QtWidgets.QWidget, OVERLAY_NAME):
+            try:
+                old.hide()
+                old.deleteLater()
+            except Exception:
+                pass
+
+        composer = ComposerDockWidget(parent=main_window)
+        composer.setObjectName(OBJECT_NAME)
+        composer.setFloating(True)
+        restore_geometry(composer)
+        composer.show()
+        print("Composer {} loaded".format(VERSION))
+    except Exception:
+        import traceback
+        print("Composer failed to start:\n{}".format(traceback.format_exc()))
+
+
+def _run_isolated(path):
+    """Load this file as the module MODULE_NAME and open the panel from it."""
+    import importlib.util
+    import sys
+    spec = importlib.util.spec_from_file_location(MODULE_NAME, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[MODULE_NAME] = module
+    spec.loader.exec_module(module)
+    module.main()
+
+
+def _restore_shared(shared, namespace):
+    """Put __main__ back: drop the names this file added, restore the ones it
+    replaced (they may belong to another panel that is open)."""
+    for name in list(namespace):
+        if name in shared:
+            namespace[name] = shared[name]
+        elif not name.startswith("__"):
+            del namespace[name]
+
+
+if __name__ == '__main__':
+    try:
+        # Not __file__: under python.ExecuteFile it can still name the script
+        # that was run before this one. The code object knows its own file.
+        _run_isolated(_run_isolated.__code__.co_filename)
+    except Exception:
+        import traceback
+        print("Composer failed to start:\n{}".format(traceback.format_exc()))
+    finally:
+        _restore_shared(_SHARED, globals())

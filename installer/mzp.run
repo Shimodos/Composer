@@ -1,0 +1,5 @@
+name "Composer a0.007"
+version 2
+run "install.ms"
+drop "install.ms"
+clear temp on MAX exit

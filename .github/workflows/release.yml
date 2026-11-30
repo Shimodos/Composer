@@ -1,0 +1,38 @@
+name: Release
+
+# Builds the .mzp (a zip archive with mzp.run at its root) and publishes it as a
+# GitHub release when a v* tag is pushed, e.g.  git tag v0.07 && git push origin v0.07
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Build the .mzp
+        run: |
+          version=$(sed -n 's/^VERSION = "\(.*\)"/\1/p' src/composer.py)
+          test -n "$version"
+          grep -q "$version" installer/install.ms
+          grep -q "$version" installer/mzp.run
+          mkdir stage
+          cp -r installer/. stage/
+          cp src/composer.py stage/
+          (cd stage && zip -r ../Composer.mzp .)
+          cp Composer.mzp "Composer_${version//./}.mzp"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" Composer.mzp Composer_*.mzp \
+            --title "Composer $VERSION" \
+            --notes "See [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/main/CHANGELOG.md) for what changed. Install: drag Composer.mzp onto a 3ds Max viewport."
