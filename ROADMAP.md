@@ -26,6 +26,11 @@ What is planned, roughly in this order. Nothing here is promised or dated.
 - **From a review to the scene**: select the object an issue is about, where it can be
   found from the point of the frame.
 - **Compare two renders** of the same shot, before and after.
+- **Decor from your own library.** Point the panel at a folder of decor models with their
+  previews; a catalogue of it is written once, and a review then names two or three models
+  that would suit the shot by colour and composition, with their thumbnails.
+- **What the client liked.** A folder of approved renders that the review learns the taste
+  from.
 
 ## Other
 
