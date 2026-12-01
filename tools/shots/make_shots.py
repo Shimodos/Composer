@@ -161,7 +161,8 @@ def run():
     rt.clearSelection()
     rt.clearUndoBuffer()
 
-    def fake(key, image_b64, media_type, context, language, provider="anthropic", model=""):
+    def fake(key, image_b64, media_type, context, language, provider="anthropic", model="",
+             focus="composition", closeup=None):
         return mod.parse_review({"type": "message", "stop_reason": "end_turn",
                                  "content": [{"type": "text", "text": json.dumps(ANSWER)}]})
 
@@ -249,7 +250,7 @@ def run():
 
     # --- the review: the answer is the sample above, nothing is sent ---
     panel.set_key("sk-ant-sample", "anthropic", "")
-    panel.language_combo.setCurrentText("English")
+    panel.set_review_language("English")
     panel.set_render(render)
     panel.review_btn.click()
     end = time.time() + 5.0

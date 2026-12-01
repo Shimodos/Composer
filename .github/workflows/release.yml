@@ -1,7 +1,7 @@
 name: Release
 
 # Builds the .mzp (a zip archive with mzp.run at its root) and publishes it as a
-# GitHub release when a v* tag is pushed, e.g.  git tag v0.07 && git push origin v0.07
+# GitHub release when a v* tag is pushed, e.g.  git tag v0.08 && git push origin v0.08
 on:
   push:
     tags: ['v*']

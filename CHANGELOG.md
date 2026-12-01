@@ -1,5 +1,32 @@
 # Changelog
 
+## a0.008
+
+### Render review
+- **What a review is about.** By default it is the picture as a whole; presets narrow it to
+  the composition, the decor, the lighting, the materials and colour, or the realism.
+- **Your own wishes.** A text field for what to look at and what to leave alone; it is sent
+  with the picture.
+- **A part of the picture.** *Picture…* opens the render; drag a frame on it and the review
+  is about that part only. The window stays open next to the panel and scales with its size.
+- **Issues and pins are linked**: a click on an issue picks its pin on the viewport, a click
+  on a pin picks the issue in the panel.
+- **Save…** writes a review as a text file, with the picture and its pins next to it. The
+  folder chosen away from the renders is remembered.
+- The language of a review follows the language of the panel.
+- The first review against a live service was made (Claude); the other services are still
+  only checked against stand-ins.
+
+### Grids
+- **The crop can be moved**: drag its outline on the viewport; *Centre* puts it back.
+
+### Panel
+- Text size, apart for the panel and for the text of a review (*Aa* in the title bar).
+- Languages are shown as codes (EN, UK, RU…).
+- The lists no longer change under the mouse wheel while the panel is scrolled.
+- Tidier layout: the dots of the hints sit on the first line of their text at any size,
+  even paddings in the cards, buttons as tall as the lists next to them.
+
 ## a0.007
 
 The first public version.

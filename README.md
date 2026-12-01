@@ -22,9 +22,9 @@ hand, not the answer of a model.
 
 1. **Before the render**, on the viewport: switch on a grid, level the camera, put the
    decor on the lines and power points, check what the edges of the frame cut.
-2. **After the render**, optional: pick the rendered picture and ask for a review of its
-   composition. Its remarks appear as numbered pins over the viewport, where the scene can
-   be changed.
+2. **After the render**, optional: pick the rendered picture and ask for a review — of the
+   picture as a whole, or only of its composition, decor, lighting, materials or realism.
+   Its remarks appear as numbered pins over the viewport, where the scene can be changed.
 
 Everything in step 1 works without a network and without any key.
 
@@ -36,8 +36,9 @@ Everything in step 1 works without a network and without any key.
 
   <img src="docs/shots/grids.jpg" width="610" alt="The grids">
 
-- **A crop you can shrink.** Pick a format and pull the size down to see how the shot could
-  be cropped in; what the crop cuts off is shaded.
+- **A crop you can shrink and move.** Pick a format, pull the size down to see how the shot
+  could be cropped in, and drag the crop by its outline on the viewport; what it cuts off
+  is shaded.
 - **Camera hints** for the camera the viewport looks through: tilted horizon, converging
   verticals, lens, height. Buttons level the camera or switch on the automatic vertical
   tilt of a Corona Camera or a Physical Camera.
@@ -49,7 +50,8 @@ Everything in step 1 works without a network and without any key.
   show or touch, and how the objects weigh left against right. *Select* picks the object.
 - **Render review** with your own API key, see below.
 - **Every change to the scene is one undo step.**
-- Interface in **English, Ukrainian and Russian** (button in the title bar).
+- Interface in **English, Ukrainian and Russian** (button in the title bar); the size of
+  the text is set apart for the panel and for the reviews (*Aa*).
 - **Dark and light** palettes, picked from the 3ds Max colour scheme or with the button in
   the title bar. Rolls up into its title bar.
 
@@ -59,6 +61,8 @@ Everything in step 1 works without a network and without any key.
 | Colour of a grid | click the square next to it |
 | Flip the triangle or the spiral | arrows button on its row |
 | Shrink the crop | *Size* slider under *Crop* |
+| Move the crop | drag its outline on the viewport; *Centre* puts it back |
+| Show an issue of a review on the viewport | click its text, or its pin |
 | Fix the horizon or the verticals | button under the hint |
 | Move decor to the grid | select it, then *To line* or *To point* |
 | Check the edges and the balance | *Check* under *Whole frame* |
@@ -77,7 +81,19 @@ works as it does.
    picked by hand.
 2. **Choose…** the rendered picture (JPG, PNG, TIF, BMP, TGA). The render output of the
    scene is offered when that file exists.
-3. Pick the language of the review and press **Review**.
+3. Press **Review**. The review comes in the language of the panel; the list next to the
+   button picks another.
+
+What can be set before pressing it:
+
+- **What the review is about**: *Everything* (the picture as a whole, the default), or one
+  of *Composition*, *Decor*, *Lighting*, *Materials and colour*, *Realism*.
+- **Your own wishes**, in the text field: what to look at and what to leave alone.
+- **A part of the picture**: *Picture…* opens the render; drag a frame on it and the review
+  is about that part only (the whole picture is still sent, as context).
+
+Afterwards: a click on an issue picks its pin on the viewport and the other way round, and
+**Save…** writes the review as a text file with the picture and its pins next to it.
 
 <img src="docs/shots/key-dialog.png" width="400" alt="The API key dialog">
 
@@ -97,15 +113,17 @@ What to know:
 
 - **It is billed to your key** by the service, per review. A review already made is kept on
   this computer and shown again without a new request, for as long as the picture file, the
-  language, the service and the model are the same.
-- **What is sent**: a copy of the picture scaled down to 2048 pixels on the long side, the
-  camera hints of the panel and the names of the grids that are on. Nothing else of the
-  scene leaves the computer. The picture on disk is not changed.
+  language, the service, the model, what the review is about, the part of the picture and
+  your wishes are the same. Change any of them and it is another review.
+- **What is sent**: a copy of the picture scaled down to 2048 pixels on the long side (and
+  a close-up of the part, when one is chosen), your wishes, the camera hints of the panel
+  and the names of the grids that are on. Nothing else of the scene leaves the computer.
+  The picture on disk is not changed.
 - **The key** is kept in the settings of this computer and sent only to the service it
   belongs to.
 - The requests follow each service's own documentation as it was on 2026-11-30. The author
-  has run the reviews against stand-ins for the services, not against every live service;
-  if one of them answers with an error, the status line shows what it said.
+  has made live reviews with Claude; the other services are checked against stand-ins
+  only. If one of them answers with an error, the status line shows what it said.
 
 ## Installation
 

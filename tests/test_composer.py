@@ -632,7 +632,7 @@ def provider_checks(mod, panel, calls, render):
     check("panel: a key that says nothing keeps the service and its model",
           (panel._provider, panel._model) == ("xai", "grok-4.7-latest"))
     panel.set_render(render)
-    panel.language_combo.setCurrentText("English")
+    panel.set_review_language("English")
     check("panel: another service has reviews of its own", panel.review is None)
     before = len(calls)
     panel.review_btn.click()
@@ -747,7 +747,8 @@ def review_checks(mod, panel):
     # --- with a key: the network is stood in for, nothing is sent ---
     calls = []
 
-    def fake(key, image_b64, media_type, context, language, provider="anthropic", model=""):
+    def fake(key, image_b64, media_type, context, language, provider="anthropic", model="",
+             focus="composition", closeup=None):
         calls.append((key, media_type, context, language, len(image_b64), provider, model))
         if key == "bad-key":
             raise mod.ReviewError("Review: the API key was not accepted.")
@@ -755,7 +756,7 @@ def review_checks(mod, panel):
 
     mod.request_review = fake
     panel.set_key("test-key")
-    panel.language_combo.setCurrentText("English")
+    panel.set_review_language("English")
     check("key: the tools appear", not panel.review_tools.isHidden() and panel.key_btn.text() == "Key")
     check("key: no picture, nothing to send", not panel.review_btn.isEnabled())
     panel.set_render(render)
@@ -789,9 +790,9 @@ def review_checks(mod, panel):
     pin = QtGui.QColor(image.pixel(776, 263))       # inside the first pin, off its number
     check("a pin of a serious issue is red", pin.red() > 200 and pin.green() < 110, pin.name())
 
-    panel.language_combo.setCurrentText("Russian")
+    panel.set_review_language("Russian")
     check("another language is another review", panel.review is None and panel.overlay.pins == [])
-    panel.language_combo.setCurrentText("English")
+    panel.set_review_language("English")
     check("a review already made comes back without a call",
           panel.review is not None and len(calls) == 1)
 
@@ -804,7 +805,7 @@ def review_checks(mod, panel):
 
     # --- errors ---
     panel.set_key("bad-key")
-    panel.language_combo.setCurrentText("German")
+    panel.set_review_language("German")
     panel.review_btn.click()
     check("a refused key is reported",
           wait_for(lambda: panel.status_label.text() == "Review: the API key was not accepted.")
@@ -821,9 +822,399 @@ def review_checks(mod, panel):
     # Left for the pictures: a review on show.
     panel.set_key("test-key", "anthropic", "")
     panel.set_render(render)
-    panel.language_combo.setCurrentText("English")
+    panel.set_review_language("English")
     panel.poll()
     return mod, panel                               # the panel was opened anew: a new module too
+
+
+def review_tools_checks(mod, panel):
+    """What a review is about, a part of the picture, picking an issue,
+    keeping a review, the size of the text. The panel comes with a review of
+    render_<year>.png (4000 x 2000) on show."""
+    import base64
+    import json
+
+    render = panel._review_path
+    plain = panel.review
+
+    # --- what the review is about ---
+    def system_of(focus):
+        return json.loads(mod.review_request("k", "QUJD", "image/jpeg", "ctx", "English",
+                                             focus=focus)[2].decode("utf-8"))["system"]
+
+    check("focus: composition, decor and lighting are asked for in their own words",
+          "Judge the composition, not the rendering" in system_of("composition")
+          and "reviewing the decor and styling of" in system_of("decor")
+          and "Judge the decor and styling, not the camera" in system_of("decor")
+          and "for the lighting alone" in system_of("lighting")
+          and "Judge the lighting, not the framing" in system_of("lighting")
+          and system_of("nonsense") == system_of("all")
+          and "Judge the picture as a whole" in system_of("all")
+          and "for the overall quality alone" in system_of("all")
+          and "Judge the materials and the colours" in system_of("materials")
+          and "as a photograph of a real place" in system_of("realism")
+          and mod.FOCUS_KEYS == ("all", "composition", "decor", "lighting", "materials", "realism")
+          and not any("{" in system_of(f) for f in mod.FOCUS_KEYS))
+    check("focus: the context names it",
+          mod.review_context(10, 10, focus="lighting").startswith("Review the lighting of this render"))
+
+    # --- a part of the picture ---
+    check("region: kept inside the picture, too small or the whole of it is none",
+          mod.tidy_region((0.5, 0.5, 0.9, 0.25)) == (0.5, 0.5, 0.5, 0.25)
+          and mod.tidy_region((0.2, 0.2, 0.01, 0.5)) is None
+          and mod.tidy_region((0.0, 0.0, 1.0, 1.0)) is None and mod.tidy_region("junk") is None)
+    context = mod.review_context(4000, 2000, focus="decor", region=(0.5, 0.5, 0.25, 0.5))
+    check("region: the context gives the rectangle",
+          "from x=0.50, y=0.50 to x=0.75, y=1.00" in context and "close-up" in context, context)
+    data, media, size = mod.encode_image(render, region=(0.5, 0.5, 0.25, 0.5))
+    part = QtGui.QImage.fromData(base64.b64decode(data))
+    check("region: the close-up is that part of the picture",
+          size == (4000, 2000) and (part.width(), part.height()) == (1000, 1000),
+          (part.width(), part.height()))
+    close = ("REVG", "image/jpeg")
+    sent = json.loads(mod.review_request("k", "QUJD", "image/jpeg", "ctx", "English",
+                                         closeup=close)[2].decode("utf-8"))
+    content = sent["messages"][0]["content"]
+    check("region: claude gets the picture, the close-up, then the text",
+          [c["type"] for c in content] == ["image", "image", "text"]
+          and content[1]["source"]["data"] == "REVG")
+    sent = json.loads(mod.review_request("k", "QUJD", "image/jpeg", "ctx", "English", "openai",
+                                         closeup=close)[2].decode("utf-8"))
+    user = sent["input"][1]["content"]
+    check("region: the responses services too",
+          [c["type"] for c in user] == ["input_text", "input_image", "input_image"]
+          and user[2]["image_url"] == "data:image/jpeg;base64,REVG")
+    sent = json.loads(mod.review_request("k", "QUJD", "image/jpeg", "ctx", "English", "gemini",
+                                         closeup=close)[2].decode("utf-8"))
+    check("region: and gemini",
+          [sorted(p)[0] for p in sent["contents"][0]["parts"]] == ["text", "inline_data", "inline_data"])
+    ids = [mod.review_id(render, "English"), mod.review_id(render, "English", "anthropic", "", "composition", None),
+           mod.review_id(render, "English", focus="decor"),
+           mod.review_id(render, "English", region=(0.5, 0.5, 0.25, 0.5))]
+    check("a review of another kind or part is another review",
+          ids[0] == ids[1] and len(set(ids)) == 3, ids)
+
+    # --- the user's own wishes ---
+    context = mod.review_context(10, 10, focus="all", note="  look at the tap,\n not the floor ")
+    check("note: goes into the context in the user's words, tidied",
+          context.startswith("Review the overall quality of this render")
+          and context.endswith("\nlook at the tap, not the floor") and "Follow them" in context, context)
+    check("note: none, nothing is added",
+          mod.review_context(10, 10, note=" \n ") == mod.review_context(10, 10))
+    check("note: cut to what is sent", len(mod.tidy_note("x" * 5000)) == mod.NOTE_LIMIT)
+    ids = [mod.review_id(render, "English"), mod.review_id(render, "English", note="  "),
+           mod.review_id(render, "English", note="the tap"),
+           mod.review_id(render, "English", note=" the  tap "),
+           mod.review_id(render, "English", note="the floor"),
+           mod.review_id(render, "English", focus="all"),
+           mod.review_id(render, "English", focus="all", note="the tap")]
+    check("note: a review asked for with other wishes is another review",
+          ids[0] == ids[1] and ids[2] == ids[3] and len(set(ids)) == 5, ids)
+
+    # --- the panel: kind and part ---
+    calls = []
+
+    def fake(key, image_b64, media_type, context, language, provider="anthropic", model="",
+             focus="composition", closeup=None):
+        calls.append((focus, closeup, context))
+        return mod.parse_review(api_answer(json.dumps(ANSWER)))
+
+    mod.request_review = fake
+    check("panel: starts with a review of everything in the whole picture, no wishes",
+          panel.focus_combo.currentData() == "all" and panel.focus_combo.currentIndex() == 0
+          and panel._region is None and panel._note == "" and panel.note_edit.toPlainText() == ""
+          and not panel.area_btn.isChecked() and not panel.save_btn.isHidden())
+    panel.focus_combo.setCurrentIndex(mod.FOCUS_KEYS.index("decor"))
+    check("panel: decor is a review of its own",
+          panel._focus == "decor" and panel.review is None and panel.save_btn.isHidden()
+          and mod.load_text("review_kind") == "decor")
+    panel.review_btn.click()
+    check("panel: the review of the decor is asked for",
+          wait_for(lambda: panel.review is not None) and calls[-1][0] == "decor"
+          and calls[-1][1] is None and calls[-1][2].startswith("Review the decor and styling"),
+          calls[-1:])
+    panel.set_region((0.5, 0.5, 0.25, 0.5))
+    check("panel: a part of the picture is a review of its own",
+          panel.review is None and panel.area_btn.isChecked()
+          and mod.load_region() == (0.5, 0.5, 0.25, 0.5), mod.load_region())
+    panel.review_btn.click()
+    check("panel: the part goes along as a close-up",
+          wait_for(lambda: panel.review is not None) and len(calls) == 2
+          and calls[-1][1][1] == "image/jpeg" and len(calls[-1][1][0]) > 1000
+          and "inside this rectangle" in calls[-1][2], [c[0] for c in calls])
+    check("panel: the part is outlined with the pins",
+          panel.overlay.region == (0.5, 0.5, 0.25, 0.5) and len(panel.overlay.pins) == 2)
+    other = os.path.join(OUT, "render_{}_other.png".format(YEAR))
+    QtGui.QImage(render).scaled(400, 200).save(other)
+    panel.set_render(other)
+    check("panel: another picture starts with the whole of it",
+          panel._region is None and mod.load_text("review_region") == "" and panel.overlay.region is None)
+    panel.set_render(render)
+    panel.focus_combo.setCurrentIndex(0)
+    check("panel: back to the first review, without a call",
+          panel.review == plain and len(calls) == 2 and panel.overlay.region is None)
+
+    # --- the panel: the user's wishes ---
+    panel.note_edit.setPlainText("Look at the tap,\nleave the floor alone")
+    check("panel: wishes are kept as they are typed",
+          panel._note == "Look at the tap, leave the floor alone"
+          and mod.load_text("review_note") == panel._note and panel.review == plain)
+    check("panel: the review on show follows when the typing stops",
+          wait_for(lambda: panel.review is None) and panel.save_btn.isHidden())
+    panel.review_btn.click()
+    check("panel: the wishes go along with the picture",
+          wait_for(lambda: panel.review is not None) and len(calls) == 3 and calls[-1][0] == "all"
+          and calls[-1][2].endswith("\nLook at the tap, leave the floor alone"), calls[-1:])
+    target = os.path.join(OUT, "saved_{}_note.md".format(YEAR))
+    panel.export_review(target)
+    with open(target, "r", encoding="utf-8") as f:
+        text = f.read()
+    check("panel: a saved review says what was asked",
+          "Reviewed: Everything\n" in text
+          and "Asked: Look at the tap, leave the floor alone\n" in text, text[:400])
+    panel.note_edit.setPlainText("")
+    check("panel: no wishes, the first review is back without a call",
+          wait_for(lambda: panel.review == plain) and len(calls) == 3)
+
+    # --- the lists and the wheel ---
+    wheel = QtGui.QWheelEvent(QtCore.QPointF(5, 5), QtCore.QPointF(5, 5), QtCore.QPoint(0, 0),
+                              QtCore.QPoint(0, -120), QtCore.Qt.NoButton, QtCore.Qt.NoModifier,
+                              QtCore.Qt.NoScrollPhase, False)
+    plain_combo = QtWidgets.QComboBox(panel)
+    plain_combo.addItems(["a", "b", "c"])
+    QtWidgets.QApplication.sendEvent(plain_combo, wheel)
+    check("lists: a list of Qt as it comes is changed by the wheel", plain_combo.currentIndex() == 1,
+          plain_combo.currentIndex())
+    plain_combo.deleteLater()
+    before = (panel.review_language(), panel.focus_combo.currentIndex())
+    for combo in (panel.language_combo, panel.focus_combo):
+        combo.setFocus()
+        QtWidgets.QApplication.sendEvent(combo, wheel)
+    check("lists: the wheel does not change the language or the kind of a review",
+          (panel.review_language(), panel.focus_combo.currentIndex()) == before)
+
+    # --- the dialog of the part ---
+    dialog = mod.RegionDialog(panel, QtGui.QImage(render), (0.1, 0.1, 0.3, 0.3))
+    canvas = dialog.canvas
+
+    def lay_out(width, height):
+        # The dialog is not shown here, and a hidden window is only laid out
+        # when it is shown: do it by hand.
+        dialog.resize(width, height)
+        dialog.layout().setGeometry(QtCore.QRect(0, 0, width, height))
+
+    hint = dialog.sizeHint()
+    lay_out(hint.width(), hint.height())
+    w, h = canvas.width(), canvas.height()
+    check("area: the dialog opens with the part chosen before",
+          dialog.region() == (0.1, 0.1, 0.3, 0.3) and (w, h) == (900, 450)
+          and canvas.box() == (0, 0, 900, 450), (w, h))
+    canvas.begin(0.75 * w, 0.9 * h)
+    canvas.drag(0.25 * w, 0.4 * h)
+    canvas.drag(-50, 0.4 * h)                       # dragged out of the picture
+    canvas.end()
+    check("area: a drag in any direction gives the part, kept inside the picture",
+          dialog.region() == (0.0, 0.4, 0.75, 0.5), dialog.region())
+    dialog.grab().save(os.path.join(OUT, "area_dialog_{}.png".format(YEAR)))
+    canvas.begin(100, 100)
+    canvas.drag(104, 180)
+    canvas.end()
+    check("area: a slip of the mouse is no part", dialog.region() is None)
+    # A larger window is a larger picture: as large as fits, in the middle.
+    lay_out(hint.width() + 300, hint.height() + 400)
+    left, top, bw, bh = canvas.box()
+    check("area: the picture grows with the window and keeps its shape",
+          canvas.width() == 1200 and canvas.height() == 850 and (bw, bh) == (1200, 600)
+          and (left, top) == (0, 125), (canvas.width(), canvas.height(), canvas.box()))
+    canvas.begin(left + 0.5 * bw, top + 0.5 * bh)
+    canvas.drag(left + 0.75 * bw, top - 40)         # above the picture, in the empty band
+    canvas.end()
+    check("area: a part is dragged out on the picture where it now is",
+          dialog.region() == (0.5, 0.0, 0.25, 0.5), dialog.region())
+    dialog.grab().save(os.path.join(OUT, "area_dialog_{}_large.png".format(YEAR)))
+    dialog.deleteLater()
+
+    # --- the picture stays open next to the panel ---
+    panel.choose_region()
+    shown = panel._picture
+    check("picture: its window does not hold the panel",
+          shown is not None and shown.isVisible() and not shown.isModal()
+          and QtWidgets.QApplication.activeModalWidget() is None)
+    check("picture: Review waits for the window to close, the rest works",
+          not panel.review_btn.isEnabled() and panel.area_btn.isEnabled()
+          and panel.focus_combo.isEnabled() and panel.review == plain)
+    before = len(calls)
+    panel.start_review()
+    panel.choose_region()
+    check("picture: no review is started and no second window opened meanwhile",
+          len(calls) == before and panel._review_wait is None and panel._picture is shown)
+    shown.canvas.region = (0.5, 0.5, 0.25, 0.5)
+    shown.accept()
+    check("picture: OK takes the part and gives Review back",
+          panel._picture is None and panel._region == (0.5, 0.5, 0.25, 0.5)
+          and panel.review_btn.isEnabled() and panel.area_btn.isChecked())
+    panel.choose_region()
+    panel._picture.canvas.region = None
+    panel._picture.reject()
+    check("picture: closed without OK, the part stays as it was",
+          panel._picture is None and panel._region == (0.5, 0.5, 0.25, 0.5)
+          and panel.review_btn.isEnabled())
+    panel.choose_region()
+    panel.set_render(other)
+    check("picture: another render closes the window of the one before",
+          panel._picture is None and panel._region is None)
+    panel.set_render(render)
+    check("picture: back to the first review", panel.review == plain and panel._region is None)
+
+    # --- an issue and its pin ---
+    check("issues: each has a row to click", sorted(panel._issue_rows) == [1, 2])
+    panel.select_issue(2)
+    check("issues: a click on the text picks the pin",
+          panel._issue == 2 and panel.overlay.selected == 2
+          and "background-color" in panel._issue_rows[2].styleSheet()
+          and panel._issue_rows[1].styleSheet() == "")
+    image = QtGui.QImage(800, 450, QtGui.QImage.Format_RGB32)
+    image.fill(QtGui.QColor("#3c4048"))
+    painter = QtGui.QPainter(image)
+    try:
+        panel.overlay.selected = 1
+        panel.overlay.paint(painter, (0.0, 0.0, 800.0, 450.0))
+    finally:
+        painter.end()
+    image.save(os.path.join(OUT, "pins_selected_{}.png".format(YEAR)))
+    ring = QtGui.QColor(image.pixel(776 - 15, 270))  # 15 px left of the centre of pin 1
+    check("issues: the picked pin has a ring", ring.blue() > 180 and ring.red() < 120, ring.name())
+    panel.select_issue(2)
+    check("issues: a second click lets go", panel._issue is None and panel.overlay.selected is None
+          and panel._issue_rows[2].styleSheet() == "")
+    layer = panel.overlay.pin_layer
+    layer.place(QtCore.QRect(100, 100, 800, 450), (0.0, 0.0, 800.0, 450.0), panel.overlay.pins, None)
+    check("pins: found under the mouse, and only there",
+          layer.pin_at(776, 270) == 1 and layer.pin_at(784, 276) == 1 and layer.pin_at(4, 446) == 2
+          and layer.pin_at(400, 200) is None)
+    check("pins: the layer takes the mouse on the pins only",
+          layer.mask().contains(QtCore.QPoint(776, 270)) and not layer.mask().contains(QtCore.QPoint(400, 200))
+          and not layer.mask().contains(QtCore.QPoint(776, 300)))
+    layer.clicked.emit(1)
+    check("pins: a click on a pin picks its text", panel._issue == 1 and panel.overlay.selected == 1)
+    layer.clicked.emit(1)
+    check("pins: a second click keeps it", panel._issue == 1)
+    panel.pins_btn.click()
+    check("pins: switched off, nothing is picked on the viewport", panel.overlay.selected is None)
+    panel.pins_btn.click()
+    panel.select_issue(1)
+
+    # --- keeping a review ---
+    target = os.path.join(OUT, "saved_{}.md".format(YEAR))
+    for old in (target, target[:-3] + ".jpg"):
+        if os.path.isfile(old):
+            os.remove(old)
+    panel.export_review(target)
+    with open(target, "r", encoding="utf-8") as f:
+        text = f.read()
+    check("save: the review as text",
+          text.startswith("# Render review: render_{}.png\n".format(YEAR))
+          and "Reviewed: Everything\n" in text and "Model: claude-opus-5-5\n" in text
+          and "**6/10.** " in text and "1. **Vase cut by the edge** (high). " in text
+          and "## What works\n\n- The horizon is level\n" in text and "## Crop\n\nA 4:5" in text, text)
+    saved = QtGui.QImage(target[:-3] + ".jpg")
+    pin = QtGui.QColor(saved.pixel(3880 - 35, 1200))    # inside the first pin, off its number
+    check("save: the picture with the pins next to it",
+          (saved.width(), saved.height()) == (4000, 2000) and pin.red() > 200 and pin.green() < 110,
+          (saved.width(), pin.name()))
+    check("save: reported", panel.status_label.text() == "Review saved: saved_{}.md".format(YEAR))
+    panel.export_review(os.path.join(OUT, "no", "such", "folder.md"))
+    check("save: a file that cannot be written is reported",
+          panel.status_label.text().startswith("The review could not be saved"), panel.status_label.text())
+
+    # --- a folder of their own for the reviews ---
+    beside = os.path.splitext(panel._review_path)[0] + "_review.md"
+    check("save: offered next to the render at first",
+          os.path.normcase(panel.review_target()) == os.path.normcase(beside), panel.review_target())
+    apart = os.path.join(OUT, "reviews_{}".format(YEAR))
+    if not os.path.isdir(apart):
+        os.makedirs(apart)
+    panel.keep_review_folder(os.path.join(apart, "any.md"))
+    check("save: a folder away from the renders is remembered",
+          os.path.normcase(panel.review_target())
+          == os.path.normcase(os.path.join(apart, os.path.basename(beside))), panel.review_target())
+    panel.focus_combo.setCurrentIndex(mod.FOCUS_KEYS.index("decor"))
+    check("save: the kind of the review is in the name there too",
+          os.path.basename(panel.review_target()) == os.path.basename(beside)[:-3] + "_decor.md",
+          panel.review_target())
+    panel.focus_combo.setCurrentIndex(0)
+    mod.save_text("review_folder", os.path.join(apart, "gone"))
+    check("save: a remembered folder that is gone falls back to the render's",
+          os.path.normcase(panel.review_target()) == os.path.normcase(beside), panel.review_target())
+    panel.keep_review_folder(os.path.join(apart, "any.md"))
+    panel.keep_review_folder(beside)
+    check("save: saving next to the render again forgets the folder",
+          mod.load_text("review_folder") == ""
+          and os.path.normcase(panel.review_target()) == os.path.normcase(beside), panel.review_target())
+
+    # --- the size of the text ---
+    check("text size: a stylesheet is made larger all through",
+          mod.sized('a { font: 11px "Segoe UI"; } b { font: 600 12px "Segoe UI"; width: 10px; }', 14)
+          == 'a { font: 13px "Segoe UI"; } b { font: 600 14px "Segoe UI"; width: 10px; }'
+          and mod.sized("x 12px", 12) == "x 12px")
+    check("text size: starts as designed",
+          panel._font_size == 12 and panel.titleBarWidget().font_button.text() == "Aa")
+    def row_parts(row):
+        return row.findChildren(mod.Dot)[0], row.findChildren(QtWidgets.QLabel)[0]
+
+    def sizes():
+        # Rows just made are shown, and get their font, a moment later.
+        hint_row = panel.hints_layout.itemAt(0).widget()
+        wait_for(lambda: row_parts(panel._issue_rows[1])[1].isVisible()
+                 and row_parts(hint_row)[1].isVisible())
+        return (row_parts(hint_row)[1].fontInfo().pixelSize(),
+                row_parts(panel._issue_rows[1])[1].fontInfo().pixelSize())
+
+    check("text size: the review starts at the size of the panel",
+          panel._review_font_size == 12 and sizes() == (12, 12), sizes())
+    panel.set_font_size(16)
+    check("text size: the panel follows and remembers, the review keeps its own",
+          'font: 16px "Segoe UI"' in panel._scroll.styleSheet() and mod.load_font_size() == 16
+          and sizes() == (16, 12) and mod.load_review_font_size() == 16, sizes())
+    panel.set_review_font_size(14)
+    check("text size: the text of a review is sized apart",
+          sizes() == (16, 14) and mod.load_review_font_size() == 14 and mod.load_font_size() == 16,
+          sizes())
+    panel.set_review_font_size(15)
+    check("text size: only the sizes on offer for a review too", panel._review_font_size == 14)
+    for name, row, size in (("hint", panel.hints_layout.itemAt(0).widget(), 16),
+                            ("issue", panel._issue_rows[1], 14)):
+        dot, text = row_parts(row)
+        check("dots: the dot of a {} sits on the first line of its text".format(name),
+              dot.height() == mod.line_height(size) and dot.y() == text.y()
+              and dot.height() == text.fontMetrics().height(),
+              (dot.height(), mod.line_height(size), dot.y(), text.y(), text.fontMetrics().height()))
+    summary = panel.review_layout.itemAt(0).widget()
+    hint_row = panel.hints_layout.itemAt(0).widget()
+    lefts = (row_parts(summary)[0].mapTo(panel.review_card, QtCore.QPoint(0, 0)).x(),
+             row_parts(panel._issue_rows[1])[0].mapTo(panel.review_card, QtCore.QPoint(0, 0)).x(),
+             row_parts(hint_row)[0].mapTo(hint_row.parentWidget(), QtCore.QPoint(0, 0)).x())
+    check("review: the verdict, the issues and the hints of the other cards start at one place",
+          lefts[0] == lefts[1] == lefts[2], lefts)
+    check("languages of a review: short in the list, the name in the tooltip",
+          [panel.language_combo.itemText(i) for i in range(panel.language_combo.count())]
+          == ["EN", "RU", "UK", "DE", "FR", "ES"]
+          and panel.language_combo.itemData(3, QtCore.Qt.ToolTipRole) == "German"
+          and panel.review_language() == "English")
+    check("buttons: the small ones are as tall as the lists next to them",
+          panel.review_btn.height() == panel.language_combo.height() == panel.area_btn.height(),
+          (panel.review_btn.height(), panel.language_combo.height(), panel.area_btn.height()))
+    panel.resize(320, 1500)
+    pump(200)
+    pixmap = QtGui.QPixmap(panel.size())
+    panel.render(pixmap, QtCore.QPoint(0, 0))
+    pixmap.save(os.path.join(OUT, "panel_{}_large.png".format(YEAR)))
+    panel.set_font_size(15)
+    check("text size: only the sizes on offer", panel._font_size == 16)
+    panel.set_font_size(12)
+    panel.set_review_font_size(12)
+    check("text size: back", mod.load_font_size() == 12 and 'font: 16px' not in panel._scroll.styleSheet()
+          and sizes() == (12, 12))
 
 
 def crop_checks(mod, panel):
@@ -857,6 +1248,62 @@ def crop_checks(mod, panel):
     outside = QtGui.QColor(image.pixel(250, 200)).red()
     check("crop: what it cuts off is shaded right up to the smaller crop",
           inside > 120 and outside < 100, (inside, outside))
+
+    # --- moving the crop about the frame ---
+    check("crop: a shift is kept inside the frame, junk is the middle",
+          mod.tidy_shift((3, -0.25)) == (1.0, -0.25) and mod.tidy_shift(None) == (0.0, 0.0)
+          and mod.tidy_shift(("a", 1)) == (0.0, 0.0))
+    x, y, w, h = mod.crop_rect(16.0 / 9.0, 1.0, 0.5, (-1.0, 1.0))
+    check("crop: shifted all the way it lies against the edges",
+          near(x, 0.0) and near(y + h, 1.0) and near(w, 0.28125) and near(h, 0.5), (x, y, w, h))
+    x, y, w, h = mod.crop_rect(16.0 / 9.0, 1.0, 1.0, (1.0, 1.0))
+    check("crop: at full size it only goes where there is room",
+          near(x + w, 1.0) and near(y, 0.0) and near(h, 1.0), (x, y, w, h))
+    check("crop: starts in the middle", panel.state["crop_shift"] == [0.0, 0.0]
+          and panel.overlay.crop_shift == (0.0, 0.0))
+    layer = panel.overlay.crop_layer
+    frame = (100.0, 50.0, 800.0, 450.0)
+
+    def lay():      # as the overlay does on screen, for a frame of our own
+        layer.place(QtCore.QRect(0, 0, 1000, 600), frame,
+                    mod.crop_rect(800.0 / 450.0, 1.0, 0.55, panel.overlay.crop_shift),
+                    panel.overlay.crop_shift)
+
+    lay()
+    # The crop is 247.5 x 247.5 at (376.25, 151.25) of the frame, i.e. from x = 376 to 624.
+    mask = layer.mask()
+    check("crop: the layer takes the mouse along the outline only",
+          mask.contains(QtCore.QPoint(376, 300)) and mask.contains(QtCore.QPoint(500, 151))
+          and mask.contains(QtCore.QPoint(623, 300))
+          and not mask.contains(QtCore.QPoint(500, 300)) and not mask.contains(QtCore.QPoint(300, 300))
+          and not mask.contains(QtCore.QPoint(390, 300)), mask.boundingRect())
+    # Room: (800 - 247.5) / 2 = 276.25 px across, (450 - 247.5) / 2 = 101.25 px down.
+    layer.begin(376, 300)
+    layer.drag(376 - 138, 300)
+    check("crop: dragging the outline moves the crop by as much",
+          near(panel.state["crop_shift"][0], -138 / 276.25, 0.001) and panel.state["crop_shift"][1] == 0.0
+          and panel.overlay.crop_shift == tuple(panel.state["crop_shift"]), panel.state["crop_shift"])
+    layer.drag(376 - 2000, 300 + 2000)
+    check("crop: it stops at the edges of the frame", panel.state["crop_shift"] == [-1.0, 1.0],
+          panel.state["crop_shift"])
+    layer.end()
+    layer.drag(0, 0)
+    check("crop: nothing moves once the button is up", panel.state["crop_shift"] == [-1.0, 1.0])
+    image.fill(QtGui.QColor("#808080"))
+    painter = QtGui.QPainter(image)
+    try:
+        panel.overlay.paint(painter, (0.0, 0.0, 800.0, 450.0))
+    finally:
+        painter.end()
+    image.save(os.path.join(OUT, "crop_moved_{}.png".format(YEAR)))
+    inside = QtGui.QColor(image.pixel(100, 350)).red()      # the crop is at the left, at the bottom
+    outside = QtGui.QColor(image.pixel(400, 100)).red()     # both off the lines of thirds
+    check("crop: it is drawn where it was dragged to", inside > 120 and outside < 100, (inside, outside))
+    check("crop: the place is remembered", mod.load_state()["crop_shift"] == [-1.0, 1.0])
+    panel.crop_centre_btn.click()
+    check("crop: Centre puts it back in the middle",
+          panel.state["crop_shift"] == [0.0, 0.0] and panel.overlay.crop_shift == (0.0, 0.0)
+          and mod.load_state()["crop_shift"] == [0.0, 0.0])
     panel.set_grid("crop", False)
     check("crop: the size is remembered", mod.load_state()["crop_scale"] == 55)
 
@@ -875,6 +1322,7 @@ def language_checks(mod, panel):
             used.add(node.args[0].value)
     for grid in mod.GRIDS:                          # passed to tr() as variables
         used.update((grid[1], grid[4]))
+    used.update(focus[1] for focus in mod.FOCUSES)
     used.update(mod.EDGES)
     used.update(mod.FIX_LABELS.values())
     used.update(mod.API_ERRORS.values())
@@ -915,15 +1363,24 @@ def language_checks(mod, panel):
               panel.hints and not any(h["text"].startswith(("Horizon", "Camera", "Lens", "Verticals"))
                                       for h in panel.hints), [h["text"] for h in panel.hints])
         check("languages: {} - the grids stay as they were".format(code),
-              [i[0] for i in panel.overlay.items] == grids_on and panel.review is not None)
+              [i[0] for i in panel.overlay.items] == grids_on)
+        check("languages: {} - the reviews are asked for in the language of the panel".format(code),
+              panel.review_language() == {"ru": "Russian", "uk": "Ukrainian"}[code]
+              and panel.review is None, panel.review_language())
         panel.frame_btn.click()
         panel.resize(320, 1500)
         pump(200)
         pixmap = QtGui.QPixmap(panel.size())
         panel.render(pixmap, QtCore.QPoint(0, 0))
         pixmap.save(os.path.join(OUT, "panel_{}_{}.png".format(YEAR, code)))
-    check("languages: the review follows the panel until one is chosen",
-          mod.load_language() == "English")       # chosen by the review checks
+    mod.save_text("review_language", "Spanish")    # left by a version that kept one for all
+    check("languages: a choice kept by an older version is not taken over",
+          mod.load_language() == "Ukrainian", mod.load_language())
+    panel.set_review_language("German")
+    check("languages: another language of the reviews is kept for this language of the panel",
+          mod.load_language() == "German" and mod.load_text("review_language_uk") == "German",
+          mod.load_language())
+    panel.set_review_language("Ukrainian")
     panel.set_ui_language("uk")                     # the current one: nothing happens
     pump(200)
     check("languages: choosing the current one keeps the panel", mod.composer is panel)
@@ -931,7 +1388,8 @@ def language_checks(mod, panel):
     pump(400)
     panel = mod.composer
     check("languages: back to English",
-          mod.LANG == "en" and panel.off_btn.text() == "All off" and panel.review_btn.text() == "Review")
+          mod.LANG == "en" and panel.off_btn.text() == "All off" and panel.review_btn.text() == "Review"
+          and panel.review_language() == "English" and panel.review is not None)
     return panel
 
 
@@ -1050,6 +1508,7 @@ try:
     object_checks(mod, panel)
     frame_checks(mod, panel)
     mod, panel = review_checks(mod, panel)
+    review_tools_checks(mod, panel)
     crop_checks(mod, panel)
     panel = language_checks(mod, panel)
     main_window = panel.parentWidget()

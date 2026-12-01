@@ -1,5 +1,5 @@
 """
-Composer for 3ds Max  (a0.007)
+Composer for 3ds Max  (a0.008)
 
 Floating Qt panel that helps to compose a shot:
   - composition grids drawn over the viewport inside the render frame
@@ -35,6 +35,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import threading
 
 try:                                     # 3ds Max 2025+
@@ -46,7 +47,7 @@ import pymxs
 import qtmax
 from pymxs import runtime as rt
 
-VERSION = "a0.007"
+VERSION = "a0.008"
 # Render review: one call of the Claude Messages API (platform.claude.com/docs).
 # 3ds Max ships no Anthropic SDK and the panel is one file, so it is plain HTTPS.
 API_URL = "https://api.anthropic.com/v1/messages"
@@ -76,6 +77,9 @@ REVIEW_MAX_EDGE = 2048                     # the render is scaled down to this b
 REVIEW_TIMEOUT = 240                        # seconds
 MAX_ISSUES = 6
 LANGUAGES = ("English", "Russian", "Ukrainian", "German", "French", "Spanish")
+# How the list of the panel shows them: short, the name is in the tooltip.
+LANGUAGE_CODES = {"English": "EN", "Russian": "RU", "Ukrainian": "UK", "German": "DE",
+                  "French": "FR", "Spanish": "ES"}
 IMAGE_FILTER = "Images (*.jpg *.jpeg *.png *.tif *.tiff *.bmp *.tga)"
 CROP_MIN = 20                               # the crop can shrink to this share of its size, %
 MAX_SUBJECTS = 4                            # objects hinted at once
@@ -144,6 +148,11 @@ TR = {
         "Both diagonals with their reciprocals": "Обе диагонали и перпендикуляры к ним из углов",
         "The middle of the frame": "Середина кадра",
         "Your own number of divisions": "Своё число делений",
+        "Centre": "По центру",
+        "Put the crop back in the middle of the frame.\n"
+        "To move it, drag its outline on the viewport.":
+            "Вернуть кроп в середину кадра.\n"
+            "Чтобы сдвинуть его, тяните за рамку кропа на вьюпорте.",
         "How the frame crops to another format": "Как кадр обрежется под другой формат",
         "Grids": "Сетки",
         "All off": "Выключить все",
@@ -328,6 +337,45 @@ TR = {
         "Review: no answer ({}).": "Разбор: нет ответа ({}).",
         "Review: the picture is not there any more.": "Разбор: картинки больше нет на месте.",
         "Review: no answer.": "Разбор: нет ответа.",
+        # what a review is about, its part, keeping it
+        "Composition": "Композиция",
+        "Decor": "Декор",
+        "Lighting": "Освещение",
+        "Everything": "Всё сразу",
+        "Materials and colour": "Материалы и цвет",
+        "Realism": "Реализм",
+        "What to look at and what to leave alone (optional)":
+            "На что обратить внимание и что не трогать (необязательно)",
+        "Your own wishes for the review, sent with the picture.\n"
+        "A review asked for with other wishes is a review of its own.":
+            "Ваши пожелания к разбору, уходят вместе с картинкой.\n"
+            "Разбор с другими пожеланиями — отдельный разбор.",
+        "Asked: {}": "Пожелания: {}",
+        "What the review is about": "О чём разбор",
+        "Picture…": "Картинка…",
+        "Look at the picture. Drag a frame on it to review only that part.":
+            "Посмотреть картинку. Обведите на ней рамку, чтобы разобрать только этот участок.",
+        "Picture to review": "Картинка для разбора",
+        "Drag a rectangle over the part to review. The whole picture is still sent, as context.":
+            "Обведи рамкой участок для разбора. Вся картинка тоже отправляется — как контекст.",
+        "Whole picture": "Вся картинка",
+        "Click to show this issue on the viewport": "Нажми, чтобы показать это замечание на вьюпорте",
+        "Save…": "Сохранить…",
+        "Save this review as a text file, with the picture and its pins next to it":
+            "Сохранить разбор текстовым файлом, рядом — картинка с метками",
+        "Save the review": "Сохранить разбор",
+        "Text (*.md *.txt)": "Текст (*.md *.txt)",
+        "Reviewed: {}": "Разобрано: {}",
+        ", a part of the picture": ", участок картинки",
+        "Model: {}": "Модель: {}",
+        "The review could not be saved ({}).": "Не удалось сохранить разбор ({}).",
+        "Review saved: {}": "Разбор сохранён: {}",
+        "Issues": "Замечания",
+        "high": "важно", "medium": "средне", "low": "мелочь",
+        "What works": "Что удалось",
+        "Text size": "Размер текста",
+        "Panel": "Панель",
+        "Review text": "Текст разбора",
     },
     "uk": {
         # grids
@@ -358,6 +406,11 @@ TR = {
         "Line": "Лінія",
         "Colour of the lines": "Колір ліній",
         "Flip": "Перевернути",
+        "Centre": "По центру",
+        "Put the crop back in the middle of the frame.\n"
+        "To move it, drag its outline on the viewport.":
+            "Повернути кроп у середину кадру.\n"
+            "Щоб зсунути його, тягніть за рамку кропу на в'юпорті.",
         "Format the frame is cropped to": "Формат, під який обрізається кадр",
         "Lines across the width": "Ліній по ширині",
         "Lines across the height": "Ліній по висоті",
@@ -534,6 +587,45 @@ TR = {
         "Review: no answer ({}).": "Розбір: немає відповіді ({}).",
         "Review: the picture is not there any more.": "Розбір: картинки вже немає на місці.",
         "Review: no answer.": "Розбір: немає відповіді.",
+        # what a review is about, its part, keeping it
+        "Composition": "Композиція",
+        "Decor": "Декор",
+        "Lighting": "Освітлення",
+        "Everything": "Усе одразу",
+        "Materials and colour": "Матеріали й колір",
+        "Realism": "Реалізм",
+        "What to look at and what to leave alone (optional)":
+            "На що звернути увагу і чого не чіпати (необов'язково)",
+        "Your own wishes for the review, sent with the picture.\n"
+        "A review asked for with other wishes is a review of its own.":
+            "Ваші побажання до розбору, надсилаються разом із картинкою.\n"
+            "Розбір з іншими побажаннями — окремий розбір.",
+        "Asked: {}": "Побажання: {}",
+        "What the review is about": "Про що розбір",
+        "Picture…": "Картинка…",
+        "Look at the picture. Drag a frame on it to review only that part.":
+            "Подивитися картинку. Обведіть на ній рамку, щоб розібрати лише цю ділянку.",
+        "Picture to review": "Картинка для розбору",
+        "Drag a rectangle over the part to review. The whole picture is still sent, as context.":
+            "Обведи рамкою ділянку для розбору. Уся картинка теж надсилається — як контекст.",
+        "Whole picture": "Уся картинка",
+        "Click to show this issue on the viewport": "Натисни, щоб показати це зауваження на в'юпорті",
+        "Save…": "Зберегти…",
+        "Save this review as a text file, with the picture and its pins next to it":
+            "Зберегти розбір текстовим файлом, поруч — картинка з мітками",
+        "Save the review": "Зберегти розбір",
+        "Text (*.md *.txt)": "Текст (*.md *.txt)",
+        "Reviewed: {}": "Розібрано: {}",
+        ", a part of the picture": ", ділянка картинки",
+        "Model: {}": "Модель: {}",
+        "The review could not be saved ({}).": "Не вдалося зберегти розбір ({}).",
+        "Review saved: {}": "Розбір збережено: {}",
+        "Issues": "Зауваження",
+        "high": "важливо", "medium": "середнє", "low": "дрібниця",
+        "What works": "Що вдалося",
+        "Text size": "Розмір тексту",
+        "Panel": "Панель",
+        "Review text": "Текст розбору",
     },
 }
 
@@ -560,14 +652,25 @@ def inscribed(aspect, ratio):
     return ((1.0 - w) / 2.0, (1.0 - h) / 2.0, w, h)
 
 
-def crop_rect(aspect, ratio, scale=1.0):
+def tidy_shift(shift):
+    """Where the crop sits in the room the frame leaves it, across and down:
+    -1 at the left / top edge, 0 in the middle, 1 at the right / bottom."""
+    try:
+        sx, sy = [min(1.0, max(-1.0, float(value))) for value in shift]
+    except (TypeError, ValueError):
+        return (0.0, 0.0)
+    return (round(sx, 4), round(sy, 4))
+
+
+def crop_rect(aspect, ratio, scale=1.0, shift=(0.0, 0.0)):
     """The crop: the largest rectangle of that ratio in the frame, made
-    smaller around the middle of the frame by `scale` (1 = as large as it
-    gets): (x, y, w, h) in frame units."""
+    smaller by `scale` (1 = as large as it gets) and moved off the middle of
+    the frame by `shift` (see tidy_shift): (x, y, w, h) in frame units."""
     _x, _y, w, h = inscribed(aspect, ratio)
     scale = min(1.0, max(0.05, float(scale)))
     w, h = w * scale, h * scale
-    return ((1.0 - w) / 2.0, (1.0 - h) / 2.0, w, h)
+    sx, sy = tidy_shift(shift)
+    return ((1.0 - w) / 2.0 * (1.0 + sx), (1.0 - h) / 2.0 * (1.0 + sy), w, h)
 
 
 def _lines(xs, ys):
@@ -662,7 +765,8 @@ def spiral_shapes(aspect, variant, turns=10, steps=12):
     return shapes
 
 
-def grid_shapes(key, aspect, variant=0, divs=(4, 4), crop=1.0, crop_scale=1.0):
+def grid_shapes(key, aspect, variant=0, divs=(4, 4), crop=1.0, crop_scale=1.0,
+                crop_shift=(0.0, 0.0)):
     """Shapes of one grid for a frame of the given aspect."""
     if aspect <= 0:
         return []
@@ -686,7 +790,7 @@ def grid_shapes(key, aspect, variant=0, divs=(4, 4), crop=1.0, crop_scale=1.0):
         return _lines([float(i) / (nx + 1) for i in range(1, nx + 1)],
                       [float(i) / (ny + 1) for i in range(1, ny + 1)])
     if key == "crop":
-        x, y, w, h = crop_rect(aspect, crop, crop_scale)
+        x, y, w, h = crop_rect(aspect, crop, crop_scale, crop_shift)
         return [([(x, y), (x + w, y), (x + w, y + h), (x, y + h)], True, False)]
     return []
 
@@ -1092,28 +1196,97 @@ class ReviewError(RuntimeError):
     """Anything that kept a review from arriving; the text goes to the status line."""
 
 
-REVIEW_SYSTEM = """You are an art director reviewing the composition of a finished 3D render \
+REVIEW_SYSTEM = """You are an art director reviewing {subject} of a finished 3D render \
 (interior, architectural or product visualisation) for the 3D artist who made it. The artist \
-still has the scene open and can move the camera, change the lens, and move or swap decor, so \
-your advice is acted on directly in 3D.
+still has the scene open and can move the camera, change the lens, move or swap decor and \
+change the lights, so your advice is acted on directly in 3D.
 
-Judge the composition, not the rendering: framing and crop, where the main subject and the \
-decor sit against the compositional lines (thirds, golden ratio, diagonals), balance of \
-visual weight, leading lines, horizon and verticals, layers of depth, empty space, what the \
-edges of the frame cut or touch, and how light and contrast pull the eye. Leave noise, \
-materials and render settings alone unless they change where the eye goes.
+{judge}
 
 Be specific enough to act on: name the object, say which way to move it or the camera and \
 roughly how far (as a share of the frame, or in plain words such as "half its own width"). \
 Give each issue the point of the frame it is about, x and y from 0 to 1 with the origin at \
 the top left corner. List at most {max_issues} issues, the one that would improve the picture \
-most first. Name real strengths too, so that the artist knows what to keep. If the framing \
+most first. Name real strengths too, so that the artist knows what to keep. If the picture \
 is already good, say so and keep the list short rather than inventing problems.
 
-The score is from 1 to 10 for composition alone: 5 is a competent but unremarkable frame, 8 \
-and above is portfolio quality.
+The score is from 1 to 10 for {subject} alone: 5 is competent but unremarkable, 8 and above \
+is portfolio quality.
 
 Write every text in {language}."""
+
+# What a review can be about: key, name in the panel, the words for it in the
+# instructions, and what the model is told to judge.
+FOCUSES = (
+    ("all", "Everything", "the overall quality",
+     "Judge the picture as a whole, the way a client or an art director sees it: composition "
+     "and framing, lighting and mood, decor and styling, materials and colour, and how "
+     "believable it looks. Do not go through these one by one: pick what holds this very "
+     "picture back the most, whatever side of it that is, and say in each issue what to do "
+     "about it in the scene."),
+    ("composition", "Composition", "the composition",
+     "Judge the composition, not the rendering: framing and crop, where the main subject and "
+     "the decor sit against the compositional lines (thirds, golden ratio, diagonals), balance "
+     "of visual weight, leading lines, horizon and verticals, layers of depth, empty space, "
+     "what the edges of the frame cut or touch, and how light and contrast pull the eye. Leave "
+     "noise, materials and render settings alone unless they change where the eye goes."),
+    ("decor", "Decor", "the decor and styling",
+     "Judge the decor and styling, not the camera: whether what stands in the shot suits the "
+     "room and the main subject, how much of it there is (bare or cluttered), how it is "
+     "grouped, its scale against the furniture, the variety of heights, its colours and "
+     "materials against the palette of the scene, whether it supports the main subject or "
+     "fights it, and what looks staged, repeated or out of place. Say what to remove, move or "
+     "swap, and what to add and where: name the kind of object, its size, colour and "
+     "material."),
+    ("lighting", "Lighting", "the lighting",
+     "Judge the lighting, not the framing: the direction and softness of the main light, the "
+     "balance of daylight and lamps, exposure, blown highlights and blocked shadows, contrast, "
+     "colour temperature and colour casts where lights mix, how the light shapes the main "
+     "subject and parts it from the background, reflections and highlights on the materials, "
+     "and the mood. Advise what can be done in the scene: move, turn or resize a light, change "
+     "its intensity or temperature, add a fill or an accent, turn the sun or the environment "
+     "map, change the exposure or the white balance of the camera."),
+    ("materials", "Materials and colour", "the materials and colours",
+     "Judge the materials and the colours, not the framing: whether each surface reads as "
+     "what it is meant to be (wood, stone, fabric, metal, glass), the scale and repetition of "
+     "textures, reflections and roughness, relief, surfaces that are too clean or too "
+     "uniform, and the palette of the shot: how many colours, how saturated, warm against "
+     "cold, where the accents are and whether the colours support the main subject. Advise "
+     "what to change in the scene: which material and how (scale of the texture, roughness, "
+     "colour, variation), or which object to recolour or swap."),
+    ("realism", "Realism", "the realism",
+     "Judge how believable the picture is as a photograph of a real place, and what gives it "
+     "away as computer-made: scale and proportions of objects, objects that float or cut into "
+     "each other, missing contact shadows, surfaces too clean, straight or uniform, repeated "
+     "objects and textures, edges without bevels, missing signs of life and use, light with "
+     "no visible source, flat or overdone exposure, and lens effects a real camera would or "
+     "would not give. Advise what to change in the scene so that it reads as a photograph."),
+)
+FOCUS_KEYS = tuple(f[0] for f in FOCUSES)
+
+
+def focus_info(focus):
+    """(key, name, subject, what to judge) of a kind of review; the review of
+    everything for one that is not known."""
+    for info in FOCUSES:
+        if info[0] == focus:
+            return info
+    return FOCUSES[0]
+
+
+def tidy_region(region):
+    """A part of the picture as (x, y, w, h) in shares of it, kept inside it;
+    None for what is no part worth the name (or all of the picture)."""
+    try:
+        x, y, w, h = [float(value) for value in region]
+    except (TypeError, ValueError):
+        return None
+    x0, y0 = min(1.0, max(0.0, x)), min(1.0, max(0.0, y))
+    x1, y1 = min(1.0, max(0.0, x + w)), min(1.0, max(0.0, y + h))
+    if x1 - x0 < 0.05 or y1 - y0 < 0.05 or (x1 - x0 > 0.98 and y1 - y0 > 0.98):
+        return None
+    return (round(x0, 3), round(y0, 3), round(x1 - x0, 3), round(y1 - y0, 3))
+
 
 _TEXT = {"type": "string"}
 REVIEW_SCHEMA = {
@@ -1121,7 +1294,7 @@ REVIEW_SCHEMA = {
     "required": ["summary", "score", "strengths", "issues", "crop"],
     "properties": {
         "summary": dict(_TEXT, description="Two or three sentences: the overall verdict."),
-        "score": {"type": "integer", "description": "1 to 10, composition only."},
+        "score": {"type": "integer", "description": "1 to 10, for what is reviewed only."},
         "strengths": {"type": "array", "items": _TEXT,
                       "description": "What works and should be kept, one short sentence each."},
         "issues": {"type": "array", "items": {
@@ -1140,15 +1313,40 @@ REVIEW_SCHEMA = {
 }
 
 
-def review_context(width, height, camera_lines=(), grids=()):
-    """The text sent next to the picture: what the panel already knows."""
-    lines = ["Review the composition of this render ({} x {} pixels).".format(width, height)]
+NOTE_LIMIT = 1000       # characters of the user's own wishes sent with a review
+
+
+def tidy_note(note):
+    """The user's wishes for a review as they are sent and kept."""
+    return " ".join(str(note or "").split())[:NOTE_LIMIT]
+
+
+def review_context(width, height, camera_lines=(), grids=(), focus="composition", region=None,
+                   note=""):
+    """The text sent next to the picture: what the panel already knows and
+    what the user asked of this review."""
+    lines = ["Review {} of this render ({} x {} pixels).".format(
+        focus_info(focus)[2], width, height)]
+    if region:
+        x, y, w, h = region
+        lines.append(
+            "Review only the part of the picture inside this rectangle: from x={:.2f}, y={:.2f} "
+            "to x={:.2f}, y={:.2f} (shares of the frame, origin at the top left corner). The "
+            "second picture is a close-up of that part. The rest of the picture is context: "
+            "keep every issue inside the rectangle, and give its point in the coordinates of "
+            "the whole picture.".format(x, y, x + w, y + h))
     if camera_lines:
         lines.append("What the scene says about the camera this was rendered from:")
         lines += ["- " + line for line in camera_lines]
     if grids:
         lines.append("The artist composes with these guides, refer to them where it helps: "
                      + ", ".join(grids) + ".")
+    note = tidy_note(note)
+    if note:        # last, where it weighs most
+        lines.append(
+            "The artist's own wishes for this review, in their words. Follow them: look at "
+            "what they ask about and leave alone what they tell you to leave alone, even "
+            "where the instructions say otherwise:\n" + note)
     return "\n".join(lines)
 
 
@@ -1173,14 +1371,18 @@ def guess_provider(key):
 
 
 def review_request(key, image_b64, media_type, context, language,
-                   provider="anthropic", model=""):
-    """(url, headers, body) of the review call to a service."""
+                   provider="anthropic", model="", focus="composition", closeup=None):
+    """(url, headers, body) of the review call to a service. closeup is the
+    (base64 text, media type) of the part of the picture the review is about,
+    sent after the picture itself."""
     _id, _name, default_model, url, _prefixes = provider_info(provider)
     provider = _id
     model = (model or "").strip() or default_model
     key = key.strip()
+    _focus, _title, subject, judge = focus_info(focus)
     system = REVIEW_SYSTEM.replace("{language}", language).replace(
-        "{max_issues}", str(MAX_ISSUES))
+        "{max_issues}", str(MAX_ISSUES)).replace("{subject}", subject).replace("{judge}", judge)
+    pictures = [(image_b64, media_type)] + ([tuple(closeup)] if closeup else [])
     if provider == "anthropic":
         body = {
             "model": model,
@@ -1191,9 +1393,8 @@ def review_request(key, image_b64, media_type, context, language,
             "system": system,
             "messages": [{"role": "user", "content": [
                 {"type": "image",
-                 "source": {"type": "base64", "media_type": media_type, "data": image_b64}},
-                {"type": "text", "text": context},
-            ]}],
+                 "source": {"type": "base64", "media_type": kind, "data": data}}
+                for data, kind in pictures] + [{"type": "text", "text": context}]}],
         }
         headers = {"x-api-key": key, "anthropic-version": API_VERSION,
                    "anthropic-beta": FALLBACK_BETA, "content-type": "application/json"}
@@ -1204,10 +1405,8 @@ def review_request(key, image_b64, media_type, context, language,
         prompt = "{}\n\nAnswer with one JSON object that follows this JSON schema:\n{}\n\n{}".format(
             system, json.dumps(REVIEW_SCHEMA), context)
         body = {
-            "contents": [{"parts": [
-                {"text": prompt},
-                {"inline_data": {"mime_type": media_type, "data": image_b64}},
-            ]}],
+            "contents": [{"parts": [{"text": prompt}] + [
+                {"inline_data": {"mime_type": kind, "data": data}} for data, kind in pictures]}],
             "generationConfig": {"responseMimeType": "application/json",
                                  "maxOutputTokens": 16000},
         }
@@ -1218,11 +1417,10 @@ def review_request(key, image_b64, media_type, context, language,
             "model": model,
             "input": [
                 {"role": "system", "content": system},
-                {"role": "user", "content": [
-                    {"type": "input_text", "text": context},
+                {"role": "user", "content": [{"type": "input_text", "text": context}] + [
                     {"type": "input_image",
-                     "image_url": "data:{};base64,{}".format(media_type, image_b64)},
-                ]},
+                     "image_url": "data:{};base64,{}".format(kind, data)}
+                    for data, kind in pictures]},
             ],
             "text": {"format": {"type": "json_schema", "name": "composition_review",
                                 "schema": REVIEW_SCHEMA, "strict": True}},
@@ -1324,7 +1522,7 @@ def review_rows(review):
     rows = [{"key": "summary", "level": "info", "fixes": [],
              "text": "{}/10. {}".format(review["score"], review["summary"])}]
     for index, issue in enumerate(review["issues"]):
-        rows.append({"key": "issue{}".format(index), "fixes": [],
+        rows.append({"key": "issue{}".format(index), "fixes": [], "pin": index + 1,
                      "level": {"high": "bad", "medium": "warn"}.get(issue["severity"], "info"),
                      "text": "{}. {}: {}".format(index + 1, issue["title"], issue["advice"])})
     for index, text in enumerate(review["strengths"]):
@@ -1333,6 +1531,28 @@ def review_rows(review):
         rows.append({"key": "crop", "level": "info", "fixes": [],
                      "text": tr("Crop: ") + review["crop"]})
     return rows
+
+
+def review_markdown(review, picture="", details=()):
+    """A review as a text file to keep or pass on: Markdown, readable as
+    plain text. details are lines for under the title (what was reviewed, by
+    which model)."""
+    lines = ["# " + tr("Render review") + (": " + picture if picture else ""), ""]
+    lines += list(details) + ([""] if details else [])
+    lines += ["**{}/10.** {}".format(review["score"], review["summary"]), ""]
+    if review["issues"]:
+        lines += ["## " + tr("Issues"), ""]
+        marks = {"high": tr("high"), "medium": tr("medium"), "low": tr("low")}
+        for index, issue in enumerate(review["issues"]):
+            lines += ["{}. **{}** ({}). {}".format(
+                index + 1, issue["title"], marks[issue["severity"]], issue["advice"])]
+        lines.append("")
+    if review["strengths"]:
+        lines += ["## " + tr("What works"), ""]
+        lines += ["- " + text for text in review["strengths"]] + [""]
+    if review["crop"]:
+        lines += ["## " + tr("Crop"), "", review["crop"], ""]
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -1375,6 +1595,19 @@ def themed(css):
     return css
 
 
+FONT_SIZES = (12, 13, 14, 16)                # of the text of the panel, px; the first is the design
+
+
+def sized(css, size):
+    """A stylesheet with every font made larger by as much as size is above
+    the 12 px the panel is designed in."""
+    grow = size - FONT_SIZES[0]
+    if not grow:
+        return css
+    return re.sub(r'(\d+)px "Segoe UI"',
+                  lambda match: '{}px "Segoe UI"'.format(int(match.group(1)) + grow), css)
+
+
 STYLESHEET = """
 QWidget#root { background-color: @window@; }
 QScrollArea#scroll { background-color: @window@; border: none; }
@@ -1389,7 +1622,9 @@ QLabel { color: @text@; font: 12px "Segoe UI"; background: transparent; }
 QLabel#status { color: @text_faint@; font: 11px "Segoe UI"; }
 QLabel#caption { color: @text_faint@; font: 11px "Segoe UI"; }
 QLabel#heading { color: @text@; font: 600 12px "Segoe UI"; }
-QPushButton#mini { padding: 3px 8px; border-radius: 6px; font: 11px "Segoe UI"; }
+QPushButton#mini {
+    padding: 3px 8px; min-height: 18px; border-radius: 6px; font: 11px "Segoe UI";
+}
 QFrame#card {
     background-color: @surface@; border: 1px solid @border@; border-radius: 8px;
 }
@@ -1414,14 +1649,14 @@ QPushButton#flat {
     min-width: 26px; max-width: 26px; min-height: 26px; max-height: 26px;
 }
 QPushButton#flat:hover { background-color: @hover@; border: none; }
-QSpinBox, QComboBox {
+QSpinBox, QComboBox, QPlainTextEdit {
     background-color: @window@; color: @text@;
     border: 1px solid @border@; border-radius: 6px;
     padding: 3px 6px; min-height: 18px; font: 12px "Segoe UI";
     selection-background-color: @accent@; selection-color: @accent_text@;
 }
-QSpinBox:hover, QComboBox:hover { border: 1px solid @text_faint@; }
-QSpinBox:focus, QComboBox:focus { border: 1px solid @accent@; }
+QSpinBox:hover, QComboBox:hover, QPlainTextEdit:hover { border: 1px solid @text_faint@; }
+QSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus { border: 1px solid @accent@; }
 QComboBox QAbstractItemView {
     background-color: @surface@; color: @text@; border: 1px solid @border@;
     selection-background-color: @select@; selection-color: @text@; outline: none;
@@ -1452,6 +1687,7 @@ QMenu {
 QMenu::item { padding: 6px 24px 6px 12px; border-radius: 5px; }
 QMenu::item:selected { background-color: @select@; color: @text@; }
 QMenu::item:checked { color: @accent@; }
+QMenu::item:disabled { color: @text_faint@; }
 QMenu::indicator { width: 0; }
 """
 
@@ -1777,16 +2013,21 @@ def move_node(node, move):
 # ---------------------------------------------------------------------------
 # Render review: the picture, the call, the answers kept on this computer
 # ---------------------------------------------------------------------------
-def encode_image(path, max_edge=REVIEW_MAX_EDGE):
+def encode_image(path, max_edge=REVIEW_MAX_EDGE, region=None):
     """A render ready to send: (base64 text, media type, (width, height) of
     the original). Scaled down to max_edge on the long side and saved as
-    JPEG; the picture on disk is not touched."""
+    JPEG; the picture on disk is not touched. With a region (x, y, w, h in
+    shares of the picture) only that part is sent."""
     image = QtGui.QImage(path)
     if image.isNull():
         raise ReviewError(tr("Review: this file cannot be read as a picture "
                              "(save the render as JPG or PNG)."))
     size = (image.width(), image.height())
-    if max(size) > max_edge:
+    if region:
+        x, y, w, h = region
+        image = image.copy(int(round(x * size[0])), int(round(y * size[1])),
+                           max(1, int(round(w * size[0]))), max(1, int(round(h * size[1]))))
+    if max(image.width(), image.height()) > max_edge:
         image = image.scaled(max_edge, max_edge, Qt.KeepAspectRatio, Qt.SmoothTransformation)
     data = QtCore.QByteArray()
     buffer = QtCore.QBuffer(data)
@@ -1909,9 +2150,9 @@ def api_call(url, headers, body):
 
 
 def request_review(key, image_b64, media_type, context, language,
-                   provider="anthropic", model=""):
+                   provider="anthropic", model="", focus="composition", closeup=None):
     answer = api_call(*review_request(key, image_b64, media_type, context, language,
-                                      provider, model))
+                                      provider, model, focus, closeup))
     return parse_review(answer, provider)
 
 
@@ -1924,9 +2165,11 @@ def cache_path():
     return os.path.join(base, "AD Tools", "Composer", "reviews.json")
 
 
-def review_id(path, language, provider="anthropic", model=""):
+def review_id(path, language, provider="anthropic", model="", focus="composition",
+              region=None, note=""):
     """Names a review of this very file (as it is on disk now) in a language
-    by a model of a service."""
+    by a model of a service, of one kind and of one part of the picture,
+    asked for with the user's own wishes."""
     try:
         stamp = "{}|{}".format(os.path.getmtime(path), os.path.getsize(path))
     except OSError:
@@ -1934,6 +2177,11 @@ def review_id(path, language, provider="anthropic", model=""):
     text = "|".join((os.path.normcase(os.path.abspath(path)), stamp, language))
     if (provider, model) != ("anthropic", ""):
         text += "|{}|{}".format(provider, model)
+    note = tidy_note(note)
+    if focus != "composition" or region or note:    # the plain review keeps the name it had
+        text += "|{}|{}".format(focus, ",".join(str(value) for value in region or ()))
+    if note:
+        text += "|" + note
     return hashlib.md5(text.encode("utf-8")).hexdigest()
 
 
@@ -1964,18 +2212,20 @@ class Reviewer(QtCore.QObject):
     done = QtCore.Signal(str, object, str)          # review id, review or None, error
 
     def start(self, ident, key, image_b64, media_type, context, language,
-              provider="anthropic", model=""):
+              provider="anthropic", model="", focus="composition", closeup=None):
         thread = threading.Thread(
             target=self._run,
-            args=(ident, key, image_b64, media_type, context, language, provider, model))
+            args=(ident, key, image_b64, media_type, context, language, provider, model,
+                  focus, closeup))
         thread.daemon = True
         thread.start()
 
-    def _run(self, ident, key, image_b64, media_type, context, language, provider, model):
+    def _run(self, ident, key, image_b64, media_type, context, language, provider, model,
+             focus, closeup):
         try:
             # Looked up at call time, so the tests can stand in for the network.
             review = request_review(key, image_b64, media_type, context, language,
-                                    provider, model)
+                                    provider, model, focus=focus, closeup=closeup)
             self.done.emit(ident, review, "")
         except Exception as e:
             self.done.emit(ident, None, str(e))
@@ -1997,11 +2247,16 @@ class GridOverlay(QtWidgets.QWidget):
         self.items = []                     # [(grid key, colour, variant)] to draw
         self.marks = []                     # [(u, v, to u, to v)]: objects and where they belong
         self.pins = []                      # [(u, v, number, severity)]: issues of a review
+        self.selected = None                # the number of the pin picked in the panel
+        self.region = None                  # (x, y, w, h): the part a review is about
+        self.crop_layer = CropLayer(self)   # under the pins: made first
+        self.pin_layer = PinLayer(self)
         self.opacity = 1.0
         self.line_width = 1.0
         self.divs = (4, 4)
         self.crop = 1.0
         self.crop_scale = 1.0
+        self.crop_shift = (0.0, 0.0)
         self._frame = (0.0, 0.0, 1.0, 1.0)
         self._timer = QtCore.QTimer(self)
         self._timer.setInterval(FOLLOW_INTERVAL_MS)
@@ -2011,18 +2266,49 @@ class GridOverlay(QtWidgets.QWidget):
         self.items = list(items)
         self._show_or_hide()
 
-    def set_pins(self, pins):
+    def set_pins(self, pins, selected=None, region=None):
         self.pins = list(pins)
+        self.selected = selected
+        self.region = region
         self._show_or_hide()
 
     def _show_or_hide(self):
-        if self.items or self.pins:
+        if self.items or self.pins or self.region:
             self.follow_viewport()
             self._timer.start()
         else:
             self._timer.stop()
             self.hide()
+        self._place_pins()
         self.update()
+
+    def hide(self):
+        self.pin_layer.hide()
+        self.crop_layer.hide()
+        super(GridOverlay, self).hide()
+
+    def _place_pins(self):
+        """Keep the layers that take the mouse (the outline of the crop, the
+        pins) over this window, on show with it."""
+        layer = self.crop_layer
+        left, top, w, h = self._frame
+        if self.isVisible() and w > 0 and h > 0 and any(i[0] == "crop" for i in self.items):
+            layer.place(self.geometry(), self._frame,
+                        crop_rect(w / h, self.crop, self.crop_scale, self.crop_shift),
+                        self.crop_shift)
+            if not layer.isVisible():
+                layer.show()
+                if self.pin_layer.isVisible():      # the pins stay on top
+                    self.pin_layer.raise_()
+        elif layer.isVisible():
+            layer.hide()
+        layer = self.pin_layer
+        if self.isVisible() and self.pins:
+            layer.place(self.geometry(), self._frame, self.pins, self.selected)
+            if not layer.isVisible():
+                layer.show()
+        elif layer.isVisible():
+            layer.hide()
 
     def set_marks(self, marks):
         marks = list(marks)
@@ -2046,8 +2332,9 @@ class GridOverlay(QtWidgets.QWidget):
             self.update()
         if not self.isVisible():
             self.show()
+        self._place_pins()
 
-    def paint(self, painter, frame):
+    def paint(self, painter, frame, pins=True):
         """Draw the grids into the frame (left, top, w, h) of the painter."""
         left, top, w, h = frame
         if w <= 0 or h <= 0:
@@ -2058,14 +2345,14 @@ class GridOverlay(QtWidgets.QWidget):
         painter.setBrush(Qt.NoBrush)
         for key, color, variant in self.items:
             if key == "crop":               # what the crop cuts off is shaded
-                x, y, cw, ch = crop_rect(aspect, self.crop, self.crop_scale)
+                x, y, cw, ch = crop_rect(aspect, self.crop, self.crop_scale, self.crop_shift)
                 outer = QtGui.QPainterPath()
                 outer.addRect(QtCore.QRectF(left, top, w, h))
                 inner = QtGui.QPainterPath()
                 inner.addRect(QtCore.QRectF(left + x * w, top + y * h, cw * w, ch * h))
                 painter.fillPath(outer.subtracted(inner), QtGui.QColor(0, 0, 0, 120))
             for points, closed, dim in grid_shapes(key, aspect, variant, self.divs, self.crop,
-                                                   self.crop_scale):
+                                                   self.crop_scale, self.crop_shift):
                 pen_color = QtGui.QColor(color)
                 if dim:
                     pen_color.setAlpha(110)
@@ -2095,29 +2382,195 @@ class GridOverlay(QtWidgets.QWidget):
             painter.setBrush(color)
             painter.drawEllipse(there, 4.0, 4.0)
             painter.setBrush(Qt.NoBrush)
-        # Issues of the render review: numbered pins.
-        fills = {"high": "#e5484d", "medium": "#f5a524", "low": "#8b93a1"}
-        font = QtGui.QFont("Segoe UI")
-        font.setPixelSize(12)
-        font.setBold(True)
-        painter.setFont(font)
-        for u, v, number, severity in self.pins:
-            centre = QtCore.QPointF(left + u * w, top + v * h)
-            painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 230), 1.5))
-            painter.setBrush(QtGui.QColor(fills.get(severity, fills["medium"])))
-            painter.drawEllipse(centre, 11.0, 11.0)
-            painter.setPen(QtGui.QColor("#101216"))
-            painter.drawText(QtCore.QRectF(centre.x() - 11.0, centre.y() - 11.0, 22.0, 22.0),
-                             Qt.AlignCenter, str(number))
+        # The part of the picture a review is about.
+        if self.region:
+            x, y, rw, rh = self.region
+            rect = QtCore.QRectF(left + x * w, top + y * h, rw * w, rh * h)
+            for pen_color, width, style in ((QtGui.QColor(0, 0, 0, 150), 3.0, Qt.SolidLine),
+                                            (color, 1.5, Qt.DashLine)):
+                pen = QtGui.QPen(pen_color)
+                pen.setWidthF(width)
+                pen.setStyle(style)
+                painter.setPen(pen)
+                painter.drawRect(rect)
+        if pins:
+            paint_pins(painter, frame, self.pins, self.selected)
         painter.setBrush(Qt.NoBrush)
 
     def paintEvent(self, event):
         # A Python exception while a QPainter is active crashes Max: always end it.
         painter = QtGui.QPainter(self)
         try:
-            self.paint(painter, self._frame)
+            self.paint(painter, self._frame, pins=False)    # on screen the pin layer has them
         except Exception as e:
             print("Composer: drawing failed ({})".format(e))
+        finally:
+            painter.end()
+
+
+PIN_RADIUS = 11.0
+
+
+def paint_pins(painter, frame, pins, selected=None, scale=1.0):
+    """Issues of the render review as numbered pins in the frame (left, top,
+    w, h) of the painter; the selected one gets a ring."""
+    left, top, w, h = frame
+    fills = {"high": "#e5484d", "medium": "#f5a524", "low": "#8b93a1"}
+    radius = PIN_RADIUS * scale
+    font = QtGui.QFont("Segoe UI")
+    font.setPixelSize(max(1, int(round(12 * scale))))
+    font.setBold(True)
+    painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+    painter.setOpacity(1.0)
+    painter.setFont(font)
+    for u, v, number, severity in pins:
+        centre = QtCore.QPointF(left + u * w, top + v * h)
+        if number == selected:
+            painter.setBrush(Qt.NoBrush)
+            for pen_color, width in ((QtGui.QColor(0, 0, 0, 150), 5.0), (QtGui.QColor(MARK_COLOR), 3.0)):
+                painter.setPen(QtGui.QPen(pen_color, width * scale))
+                painter.drawEllipse(centre, radius + 4.0 * scale, radius + 4.0 * scale)
+        painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 230), 1.5 * scale))
+        painter.setBrush(QtGui.QColor(fills.get(severity, fills["medium"])))
+        painter.drawEllipse(centre, radius, radius)
+        painter.setPen(QtGui.QColor("#101216"))
+        painter.drawText(QtCore.QRectF(centre.x() - radius, centre.y() - radius,
+                                       2 * radius, 2 * radius), Qt.AlignCenter, str(number))
+    painter.setBrush(Qt.NoBrush)
+
+
+class PinLayer(QtWidgets.QWidget):
+    """The pins of a review as a window of their own over the grids: unlike
+    the overlay it takes the mouse, but only on the pins themselves. Its mask
+    is the discs of the pins, and a masked widget gets mouse events on its
+    visible part only (QWidget::setMask), so everywhere else the clicks go
+    to the viewport as before."""
+    clicked = QtCore.Signal(int)                    # the number of the pin
+
+    def __init__(self, overlay):
+        super(PinLayer, self).__init__(overlay)
+        self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setCursor(Qt.PointingHandCursor)
+        self._frame = (0.0, 0.0, 1.0, 1.0)
+        self.pins = []
+        self.selected = None
+
+    def place(self, rect, frame, pins, selected):
+        """Lie over the overlay (rect on screen) with its pins."""
+        if rect != self.geometry():
+            self.setGeometry(rect)
+        if (frame, list(pins), selected) == (self._frame, self.pins, self.selected):
+            return                                  # called on every tick of the overlay
+        self._frame, self.pins, self.selected = frame, list(pins), selected
+        left, top, w, h = frame
+        reach = int(PIN_RADIUS + 7)                 # the disc and the ring of a selected pin
+        region = QtGui.QRegion()
+        for u, v, _number, _severity in self.pins:
+            region = region.united(QtGui.QRegion(
+                int(left + u * w) - reach, int(top + v * h) - reach, 2 * reach, 2 * reach,
+                QtGui.QRegion.Ellipse))
+        self.setMask(region)
+        self.update()
+
+    def pin_at(self, x, y):
+        """The number of the pin under a point of this window, or None."""
+        left, top, w, h = self._frame
+        for u, v, number, _severity in reversed(self.pins):
+            if math.hypot(x - (left + u * w), y - (top + v * h)) <= PIN_RADIUS + 3:
+                return number
+        return None
+
+    def mousePressEvent(self, event):
+        number = self.pin_at(event.pos().x(), event.pos().y())
+        if number is not None:
+            self.clicked.emit(number)
+        event.accept()
+
+    def paintEvent(self, event):
+        painter = QtGui.QPainter(self)
+        try:
+            paint_pins(painter, self._frame, self.pins, self.selected)
+        except Exception as e:
+            print("Composer: drawing failed ({})".format(e))
+        finally:
+            painter.end()
+
+
+class CropLayer(QtWidgets.QWidget):
+    """The outline of the crop as a window of its own over the grids, so
+    that the crop can be dragged about the frame. Like the layer of the pins
+    it takes the mouse on its mask only: a band along the outline. The band
+    is painted all but transparent, since a translucent window lets the
+    mouse through wherever nothing is painted."""
+    moved = QtCore.Signal(float, float)             # the new shift of the crop
+    BAND = 6                                        # pixels to each side of the outline
+
+    def __init__(self, overlay):
+        super(CropLayer, self).__init__(overlay)
+        self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setCursor(Qt.SizeAllCursor)
+        self._placed = None
+        self._room = (0.0, 0.0)                     # pixels the crop can go each way
+        self._shift = (0.0, 0.0)
+        self._drag = None                           # (x, y, shift) where a drag began
+
+    def place(self, rect, frame, crop, shift):
+        """Lie over the overlay (rect on screen) with the band on the crop
+        (x, y, w, h in frame units) that sits at `shift`."""
+        if rect != self.geometry():
+            self.setGeometry(rect)
+        if (frame, crop, shift) == self._placed:
+            return                                  # called on every tick of the overlay
+        self._placed = (frame, crop, shift)
+        left, top, w, h = frame
+        x, y, cw, ch = crop
+        self._room = ((1.0 - cw) * w / 2.0, (1.0 - ch) * h / 2.0)
+        self._shift = shift
+        box = QtCore.QRect(int(round(left + x * w)), int(round(top + y * h)),
+                           int(round(cw * w)), int(round(ch * h)))
+        band = self.BAND
+        self.setMask(QtGui.QRegion(box.adjusted(-band, -band, band, band)).subtracted(
+            QtGui.QRegion(box.adjusted(band, band, -band, -band))))
+        self.update()
+
+    def begin(self, x, y):
+        self._drag = (x, y, self._shift)
+
+    def drag(self, x, y):
+        """The mouse went to a point of this window with the button down."""
+        if self._drag is None:
+            return
+        x0, y0, (sx, sy) = self._drag
+        if self._room[0] >= 1.0:
+            sx += (x - x0) / self._room[0]
+        if self._room[1] >= 1.0:
+            sy += (y - y0) / self._room[1]
+        self.moved.emit(*tidy_shift((sx, sy)))
+
+    def end(self):
+        self._drag = None
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.begin(event.pos().x(), event.pos().y())
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        self.drag(event.pos().x(), event.pos().y())
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        self.end()
+        event.accept()
+
+    def paintEvent(self, event):
+        painter = QtGui.QPainter(self)
+        try:
+            painter.fillRect(self.rect(), QtGui.QColor(0, 0, 0, 1))
         finally:
             painter.end()
 
@@ -2148,6 +2601,10 @@ class CustomDockWidgetTitleBar(QtWidgets.QWidget):
         self.language_button.setObjectName("language")
         self.language_button.setText(LANG.upper())
         self.language_button.setToolTip(tr("Interface language"))
+        self.font_button = self._button(self.parentWidget().open_font_menu)
+        self.font_button.setObjectName("language")
+        self.font_button.setText("Aa")
+        self.font_button.setToolTip(tr("Text size"))
         self.theme_button = self._button(self.parentWidget().toggle_theme)
         self.minimize_button = self._button(self.parentWidget().toggle_collapsed)
         self.close_button = self._button(self.parentWidget().close)
@@ -2162,6 +2619,7 @@ class CustomDockWidgetTitleBar(QtWidgets.QWidget):
         layout.addWidget(self.versionLabel)
         layout.addStretch()
         layout.addWidget(self.language_button)
+        layout.addWidget(self.font_button)
         layout.addWidget(self.theme_button)
         layout.addWidget(self.minimize_button)
         layout.addWidget(self.close_button)
@@ -2226,6 +2684,166 @@ QPushButton#primary {
 }
 QPushButton#primary:hover { background-color: @accent_hover@; }
 """
+
+
+def line_height(size):
+    """Height of a line of the panel's text of that size, px."""
+    font = QtGui.QFont("Segoe UI")
+    font.setPixelSize(int(size))
+    return QtGui.QFontMetrics(font).height()
+
+
+class Dot(QtWidgets.QWidget):
+    """The dot before a hint: as tall as the first line of its text and
+    drawn in the middle of it, so it sits on the line at any size of text."""
+    SIZE = 8
+
+    def __init__(self, color, height, parent=None):
+        super(Dot, self).__init__(parent)
+        self._color = QtGui.QColor(color)
+        self.setFixedSize(self.SIZE, max(self.SIZE, int(height)))
+
+    def paintEvent(self, event):
+        painter = QtGui.QPainter(self)
+        try:
+            painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(self._color)
+            painter.drawEllipse(QtCore.QRectF(0.0, (self.height() - self.SIZE) / 2.0 + 0.5,
+                                              self.SIZE, self.SIZE))
+        finally:
+            painter.end()
+
+
+class QuietCombo(QtWidgets.QComboBox):
+    """A list that the mouse wheel does not change: the panel scrolls, and
+    the wheel passing over a list would pick another language or kind of
+    review unseen."""
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
+class RegionCanvas(QtWidgets.QWidget):
+    """The picture, with the part to review dragged out on it."""
+
+    def __init__(self, image, region=None, parent=None):
+        super(RegionCanvas, self).__init__(parent)
+        self._image = image
+        self._shown = None                  # the picture at the size it is on show
+        self._hint = image.size().scaled(900, 620, Qt.KeepAspectRatio)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
+        self.setCursor(Qt.CrossCursor)
+        self.region = tidy_region(region) if region else None
+        self._from = None                   # where the drag began, in shares of the picture
+
+    def sizeHint(self):
+        return self._hint
+
+    def minimumSizeHint(self):
+        return QtCore.QSize(240, 160)
+
+    def box(self):
+        """Where the picture is in this widget: as large as fits, in the
+        middle, (left, top, w, h) in pixels."""
+        size = self._image.size().scaled(self.size(), Qt.KeepAspectRatio)
+        return ((self.width() - size.width()) // 2, (self.height() - size.height()) // 2,
+                max(1, size.width()), max(1, size.height()))
+
+    def _share(self, x, y):
+        left, top, w, h = self.box()
+        return (min(1.0, max(0.0, (x - left) / float(w))),
+                min(1.0, max(0.0, (y - top) / float(h))))
+
+    def begin(self, x, y):
+        self._from = self._share(x, y)
+        self.region = None
+        self.update()
+
+    def drag(self, x, y):
+        if self._from is None:
+            return
+        u, v = self._share(x, y)
+        self.region = (min(u, self._from[0]), min(v, self._from[1]),
+                       abs(u - self._from[0]), abs(v - self._from[1]))
+        self.update()
+
+    def end(self):
+        """The drag is over: a part too small to review is no part."""
+        self._from = None
+        self.region = tidy_region(self.region) if self.region else None
+        self.update()
+
+    def mousePressEvent(self, event):
+        self.begin(event.pos().x(), event.pos().y())
+
+    def mouseMoveEvent(self, event):
+        self.drag(event.pos().x(), event.pos().y())
+
+    def mouseReleaseEvent(self, event):
+        self.end()
+
+    def paintEvent(self, event):
+        painter = QtGui.QPainter(self)
+        try:
+            left, top, bw, bh = self.box()
+            if self._shown is None or (self._shown.width(), self._shown.height()) != (bw, bh):
+                self._shown = self._image.scaled(bw, bh, Qt.IgnoreAspectRatio,
+                                                 Qt.SmoothTransformation)
+            painter.drawImage(left, top, self._shown)
+            if self.region:
+                x, y, w, h = self.region
+                rect = QtCore.QRectF(left + x * bw, top + y * bh, w * bw, h * bh)
+                outer = QtGui.QPainterPath()
+                outer.addRect(QtCore.QRectF(left, top, bw, bh))
+                inner = QtGui.QPainterPath()
+                inner.addRect(rect)
+                painter.fillPath(outer.subtracted(inner), QtGui.QColor(0, 0, 0, 140))
+                painter.setPen(QtGui.QPen(QtGui.QColor(MARK_COLOR), 1.5))
+                painter.drawRect(rect)
+        except Exception as e:
+            print("Composer: drawing failed ({})".format(e))
+        finally:
+            painter.end()
+
+
+class RegionDialog(QtWidgets.QDialog):
+    """Picks the part of the picture a review is about."""
+
+    def __init__(self, parent, image, region=None):
+        super(RegionDialog, self).__init__(parent)
+        self.setWindowTitle(tr("Picture to review"))
+        self.setStyleSheet(themed(DIALOG_STYLE))
+        self.canvas = RegionCanvas(image, region, self)
+        hint = QtWidgets.QLabel(tr("Drag a rectangle over the part to review. "
+                                   "The whole picture is still sent, as context."))
+        hint.setObjectName("caption")
+        whole = QtWidgets.QPushButton(tr("Whole picture"))
+        whole.clicked.connect(self._whole)
+        ok = QtWidgets.QPushButton(tr("OK"))
+        ok.setObjectName("primary")
+        ok.setDefault(True)
+        ok.clicked.connect(self.accept)
+        cancel = QtWidgets.QPushButton(tr("Cancel"))
+        cancel.clicked.connect(self.reject)
+        buttons = QtWidgets.QHBoxLayout()
+        buttons.addWidget(whole)
+        buttons.addStretch()
+        buttons.addWidget(cancel)
+        buttons.addWidget(ok)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 12)
+        layout.setSpacing(10)
+        layout.addWidget(hint)
+        layout.addWidget(self.canvas, 1)    # a larger window is a larger picture
+        layout.addLayout(buttons)
+
+    def _whole(self):
+        self.canvas.region = None
+        self.canvas.update()
+
+    def region(self):
+        return self.canvas.region
 
 
 class KeyDialog(QtWidgets.QDialog):
@@ -2345,6 +2963,16 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
         self._reviews = load_cache()        # review id -> review
         self._reviewer = Reviewer(self)
         self._reviewer.done.connect(self._review_done)
+        self._focus = focus_info(load_text("review_kind"))[0]       # what a review is about
+        self._note = tidy_note(load_text("review_note"))            # the user's wishes for it
+        self._picture = None                # the window of the picture while it is open
+        self._region = load_region()        # the part of the picture to review, or None
+        self._issue = None                  # the number of the issue picked, as on its pin
+        self._issue_rows = {}               # number of an issue -> its row in the panel
+        self._font_size = load_font_size()                  # of the panel itself
+        self._review_font_size = load_review_font_size()    # of the text of a review
+        self.overlay.pin_layer.clicked.connect(self._pin_clicked)
+        self.overlay.crop_layer.moved.connect(self.set_crop_shift)
         self._camera_timer = QtCore.QTimer(self)
         self._camera_timer.setInterval(CAMERA_POLL_MS)
         self._camera_timer.timeout.connect(self.poll)
@@ -2420,7 +3048,7 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
         card = QtWidgets.QFrame()
         card.setObjectName("card")
         self.hints_layout = QtWidgets.QVBoxLayout(card)
-        self.hints_layout.setContentsMargins(10, 8, 8, 8)
+        self.hints_layout.setContentsMargins(10, 8, 10, 8)
         self.hints_layout.setSpacing(8)
         main_layout.addWidget(card)
 
@@ -2433,7 +3061,7 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
         card = QtWidgets.QFrame()
         card.setObjectName("card")
         self.objects_layout = QtWidgets.QVBoxLayout(card)
-        self.objects_layout.setContentsMargins(10, 8, 8, 8)
+        self.objects_layout.setContentsMargins(10, 8, 10, 8)
         self.objects_layout.setSpacing(8)
         main_layout.addWidget(card)
 
@@ -2454,7 +3082,7 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
         card = QtWidgets.QFrame()
         card.setObjectName("card")
         self.frame_layout = QtWidgets.QVBoxLayout(card)
-        self.frame_layout.setContentsMargins(10, 8, 8, 8)
+        self.frame_layout.setContentsMargins(10, 8, 10, 8)
         self.frame_layout.setSpacing(8)
         main_layout.addWidget(card)
 
@@ -2463,8 +3091,12 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
         heading = QtWidgets.QLabel(tr("Render review"))
         heading.setObjectName("heading")
         self.key_btn = self._mini_button(tr("API key…"), self.ask_key)
+        self.save_btn = self._mini_button(
+            tr("Save…"), self.save_review,
+            tr("Save this review as a text file, with the picture and its pins next to it"))
         head.addWidget(heading)
         head.addStretch()
+        head.addWidget(self.save_btn)
         head.addWidget(self.key_btn)
         main_layout.addSpacing(4)
         main_layout.addLayout(head)
@@ -2482,11 +3114,13 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
             tr("Review"), self.start_review,
             tr("Send this picture to the AI service for a review of its composition.\n"
                "It is billed to your API key; a review already made is shown again for free."))
-        self.language_combo = QtWidgets.QComboBox()
-        self.language_combo.addItems(list(LANGUAGES))
-        self.language_combo.setCurrentText(load_language())
+        self.language_combo = QuietCombo()
+        for index, language in enumerate(LANGUAGES):
+            self.language_combo.addItem(LANGUAGE_CODES[language], language)
+            self.language_combo.setItemData(index, language, Qt.ToolTipRole)
+        self.language_combo.setCurrentIndex(LANGUAGES.index(load_language()))
         self.language_combo.setToolTip(tr("Language of the review"))
-        self.language_combo.currentTextChanged.connect(self._language_changed)
+        self.language_combo.currentIndexChanged.connect(self._language_changed)
         self.pins_btn = self._mini_button(
             tr("Pins"), None,
             tr("Show the issues of the review as numbered pins over the viewport"))
@@ -2498,14 +3132,45 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
         tools.addWidget(self.review_btn, 1, 0)
         tools.addWidget(self.language_combo, 1, 1)
         tools.addWidget(self.pins_btn, 1, 2)
+        self.focus_combo = QuietCombo()
+        for focus in FOCUSES:
+            self.focus_combo.addItem(tr(focus[1]), focus[0])
+        self.focus_combo.setCurrentIndex(FOCUS_KEYS.index(self._focus))
+        self.focus_combo.setToolTip(tr("What the review is about"))
+        self.focus_combo.currentIndexChanged.connect(self._focus_changed)
+        self.area_btn = self._mini_button(
+            tr("Picture…"), self.choose_region,
+            tr("Look at the picture. Drag a frame on it to review only that part."))
+        self.area_btn.setCheckable(True)
+        tools.addWidget(self.focus_combo, 2, 0, 1, 2)
+        tools.addWidget(self.area_btn, 2, 2)
+        self.note_edit = QtWidgets.QPlainTextEdit()
+        self.note_edit.setPlainText(self._note)
+        self.note_edit.setPlaceholderText(
+            tr("What to look at and what to leave alone (optional)"))
+        self.note_edit.setToolTip(
+            tr("Your own wishes for the review, sent with the picture.\n"
+               "A review asked for with other wishes is a review of its own."))
+        self.note_edit.setTabChangesFocus(True)
+        self.note_edit.setFixedHeight(64)
+        self.note_edit.textChanged.connect(self._note_changed)
+        self._note_timer = QtCore.QTimer(self)      # typing: the panel follows once it stops
+        self._note_timer.setSingleShot(True)
+        self._note_timer.setInterval(500)
+        self._note_timer.timeout.connect(self._sync_review)
+        tools.addWidget(self.note_edit, 3, 0, 1, 3)
         tools.setColumnStretch(1, 1)
         main_layout.addWidget(self.review_tools)
 
         card = QtWidgets.QFrame()
         card.setObjectName("card")
+        self.review_card = card
+        # Every row of a review has a margin of its own (6, 4, 6, 4), which is
+        # what lights up when its issue is picked: with these the text stands
+        # where it does in the cards above.
         self.review_layout = QtWidgets.QVBoxLayout(card)
-        self.review_layout.setContentsMargins(10, 8, 8, 8)
-        self.review_layout.setSpacing(8)
+        self.review_layout.setContentsMargins(4, 4, 4, 4)
+        self.review_layout.setSpacing(0)
         main_layout.addWidget(card)
 
         main_layout.addStretch()
@@ -2612,9 +3277,14 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
         self.crop_size_label.setObjectName("caption")
         self.crop_size_label.setMinimumWidth(34)
         self.crop_size_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.crop_centre_btn = self._mini_button(
+            tr("Centre"), lambda: self.set_crop_shift(0.0, 0.0),
+            tr("Put the crop back in the middle of the frame.\n"
+               "To move it, drag its outline on the viewport."))
         row.addWidget(label)
         row.addWidget(self.crop_slider, 1)
         row.addWidget(self.crop_size_label)
+        row.addWidget(self.crop_centre_btn)
         return row
 
     # -- Interface language -------------------------------------------------
@@ -2623,7 +3293,8 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
         menu = QtWidgets.QMenu(self)
         menu.setStyleSheet(themed(MENU_STYLE))
         for code, name in UI_LANGUAGES:
-            action = menu.addAction(name)
+            action = menu.addAction(code.upper())
+            action.setToolTip(name)
             action.setCheckable(True)
             action.setChecked(code == LANG)
             action.triggered.connect(lambda _=False, c=code: self.set_ui_language(c))
@@ -2656,7 +3327,17 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
         T.clear()
         T.update(DARK if dark else LIGHT)
         self.setStyleSheet(themed("QDockWidget { background-color: @window@; }"))
-        self._scroll.setStyleSheet(themed(STYLESHEET))
+        self._scroll.setStyleSheet(sized(themed(STYLESHEET), self._font_size))
+        # The text of a review has a size of its own (the nearer sheet wins).
+        self.review_card.setStyleSheet(
+            'QLabel {{ font: {}px "Segoe UI"; }} QLabel#caption {{ font: {}px "Segoe UI"; }}'.format(
+                self._review_font_size, self._font_size - 1))
+        self.note_edit.setFixedHeight(3 * line_height(self._font_size) + 14)   # three lines
+        # The buttons that share a row with a list are as tall as the list.
+        self.language_combo.ensurePolished()
+        height = self.language_combo.sizeHint().height()
+        for button in (self.review_btn, self.pins_btn, self.area_btn):
+            button.setFixedHeight(height)
         for key in GRID_KEYS:
             self._paint_swatch(key)
             flip = self.rows[key]["flip"]
@@ -2793,6 +3474,14 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
             self.crop_slider.setValue(value)
         self._push()
 
+    def set_crop_shift(self, across, down):
+        """Where the crop sits in the frame (see tidy_shift): dragged by its
+        outline on the viewport, put back by the Centre button."""
+        shift = list(tidy_shift((across, down)))
+        if shift != self.state["crop_shift"]:
+            self.state["crop_shift"] = shift
+            self._push()
+
     def set_opacity(self, value):
         self.state["opacity"] = int(value)
         self._push()
@@ -2809,6 +3498,7 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
         overlay.divs = tuple(self.state["divs"])
         overlay.crop = dict(CROPS)[self.state["crop"]]
         overlay.crop_scale = self.state["crop_scale"] / 100.0
+        overlay.crop_shift = tuple(self.state["crop_shift"])
         items = [(key, self.state["grids"][key]["color"], self.state["grids"][key]["variant"])
                  for key in GRID_KEYS if self.state["grids"][key]["on"]]
         if items:
@@ -2919,8 +3609,12 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
         self.object_hints = hints
         self.object_buttons = self._fill_rows(self.objects_layout, hints, note)
 
-    def _fill_rows(self, layout, hints, empty_text):
-        """Put hint rows into a card; returns {fix action: its button}."""
+    def _fill_rows(self, layout, hints, empty_text, review=False):
+        """Put hint rows into a card; returns {fix action: its button}. The
+        rows of a review are set in by a margin each and have their own size
+        of text."""
+        inset = (6, 4, 6, 4) if review else (0, 0, 0, 0)
+        first_line = line_height(self._review_font_size if review else self._font_size)
         while layout.count():
             item = layout.takeAt(0)
             if item.widget() is not None:
@@ -2931,26 +3625,30 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
             empty = QtWidgets.QLabel(empty_text)
             empty.setObjectName("caption")
             empty.setWordWrap(True)
+            empty.setContentsMargins(*inset)
             layout.addWidget(empty)
             return registry
         colors = {"ok": T["ok"], "warn": T["warn"], "info": T["text_faint"], "bad": T["danger"]}
         for hint in hints:
             row = QtWidgets.QWidget()
             grid = QtWidgets.QGridLayout(row)
-            grid.setContentsMargins(0, 0, 0, 0)
+            grid.setContentsMargins(*inset)
             grid.setHorizontalSpacing(8)
             grid.setVerticalSpacing(4)
-            dot = QtWidgets.QLabel()
-            dot.setFixedSize(8, 8)
-            dot.setStyleSheet("background-color: {}; border-radius: 4px;".format(
-                colors[hint["level"]]))
+            dot = Dot(colors[hint["level"]], first_line)
             text = QtWidgets.QLabel(hint["text"])
             text.setWordWrap(True)
             grid.addWidget(dot, 0, 0, Qt.AlignTop)
             grid.addWidget(text, 0, 1)
             grid.setColumnStretch(1, 1)
-            grid.setRowMinimumHeight(0, 16)
-            dot.setContentsMargins(0, 0, 0, 0)
+            if hint.get("pin"):             # an issue of a review: a click picks its pin
+                number = hint["pin"]
+                row.setObjectName("issue")
+                row.setAttribute(Qt.WA_StyledBackground, True)
+                row.setCursor(Qt.PointingHandCursor)
+                row.setToolTip(tr("Click to show this issue on the viewport"))
+                row.mousePressEvent = lambda _event, n=number: self.select_issue(n)
+                self._issue_rows[number] = row
             if hint["fixes"]:
                 buttons = QtWidgets.QHBoxLayout()
                 buttons.setSpacing(6)
@@ -3092,17 +3790,202 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
             self.set_render(path)
 
     def set_render(self, path):
-        self._review_path = os.path.normpath(path) if path else ""
+        path = os.path.normpath(path) if path else ""
+        if path != self._review_path and self._picture is not None:
+            self._picture.reject()                          # it shows the picture before
+        if path != self._review_path and self._region:      # a part of another picture
+            self._region = None
+            save_text("review_region", "")
+        self._review_path = path
         save_text("review_image", self._review_path)
         self._sync_review()
 
-    def _language_changed(self, language):
-        save_text("review_language", language)
+    def _language_changed(self, _index):
+        save_text("review_language_" + LANG, self.review_language())
         self._sync_review()
 
     def _pins_toggled(self, on):
         save_text("review_pins", "on" if on else "off")
         self._show_pins()
+
+    def _focus_changed(self, _index):
+        self._focus = focus_info(self.focus_combo.currentData())[0]
+        save_text("review_kind", self._focus)
+        self._sync_review()
+
+    def _note_changed(self):
+        """The user's wishes are typed: kept at once, the review on show
+        follows when the typing stops (see _note_timer)."""
+        self._note = tidy_note(self.note_edit.toPlainText())
+        save_text("review_note", self._note)
+        self._note_timer.start()
+
+    def choose_region(self):
+        """The Area button: drag out the part of the picture to review."""
+        self.area_btn.setChecked(bool(self._region))        # the click itself toggled it
+        image = QtGui.QImage(self._review_path)
+        if image.isNull():
+            self.set_status(tr("Choose a rendered picture to review"), warn=True)
+            return
+        if self._picture is not None:       # already open: bring it to the front
+            self._picture.raise_()
+            self._picture.activateWindow()
+            return
+        # Not modal: the review is read and scrolled next to the picture. Only
+        # the Review button waits for the window to close (see _sync_review).
+        dialog = RegionDialog(self, image, self._region)
+        dialog.setModal(False)
+        dialog.setAttribute(Qt.WA_DeleteOnClose, True)
+        dialog.accepted.connect(lambda: self.set_region(dialog.region()))
+        dialog.finished.connect(self._picture_closed)
+        self._picture = dialog
+        dialog.show()
+        self._sync_review()
+
+    def _picture_closed(self, _result=0):
+        self._picture = None
+        self._sync_review()
+
+    def set_region(self, region):
+        """Review this part (x, y, w, h in shares of the picture), or all of
+        it with None."""
+        self._region = tidy_region(region) if region else None
+        save_text("review_region", json.dumps(self._region) if self._region else "")
+        self._sync_review()
+
+    # -- An issue and its pin -------------------------------------------------
+    def select_issue(self, number, reveal=False):
+        """Pick an issue of the review on show, by its number: its row and
+        its pin light up. Picking it again lets go of it. reveal brings the
+        row into view (the pick came from the viewport)."""
+        if not self.review or not 1 <= number <= len(self.review["issues"]):
+            number = None
+        self._issue = None if number == self._issue else number
+        self._mark_issue()
+        self._show_pins()
+        row = self._issue_rows.get(self._issue)
+        if reveal and row is not None:
+            if self._collapsed:
+                self.toggle_collapsed()
+            self._scroll.ensureWidgetVisible(row, 0, 24)
+
+    def _pin_clicked(self, number):
+        if number != self._issue:           # a click on the pin picks, it does not let go
+            self.select_issue(number, reveal=True)
+
+    def _mark_issue(self):
+        for number, row in self._issue_rows.items():
+            row.setStyleSheet(
+                "QWidget#issue {{ background-color: {}; border-radius: 6px; }}".format(T["select"])
+                if number == self._issue else "")
+
+    # -- Keeping a review -----------------------------------------------------
+    def save_review(self):
+        """The Save button: the review as a file of the user's choosing."""
+        if not self.review:
+            return
+        path, _filter = QtWidgets.QFileDialog.getSaveFileName(
+            self, tr("Save the review"), self.review_target(), tr("Text (*.md *.txt)"))
+        if path:
+            self.keep_review_folder(path)
+            self.export_review(path)
+
+    def review_target(self):
+        """Where the Save dialog opens: the folder the user keeps his reviews
+        in when he chose one away from the renders, else next to the render."""
+        folder, name = os.path.split(os.path.splitext(self._review_path)[0] + "_review")
+        if self._focus != "all":
+            name += "_" + self._focus
+        kept = load_text("review_folder")
+        if kept and os.path.isdir(kept):
+            folder = kept
+        return os.path.join(folder, name + ".md")
+
+    def keep_review_folder(self, path):
+        """Remember the folder of a saved review when it is not the render's
+        own: the next review is offered there. Saving next to the render
+        again forgets it."""
+        folder = os.path.dirname(os.path.abspath(path))
+        beside = os.path.dirname(os.path.abspath(self._review_path))
+        same = os.path.normcase(folder) == os.path.normcase(beside)
+        save_text("review_folder", "" if same else folder)
+
+    def export_review(self, path):
+        """Write the review on show as text to path, and next to it the
+        picture with the pins of the issues on it."""
+        review = self.review
+        if not review:
+            return
+        details = [tr("Reviewed: {}").format(tr(focus_info(self._focus)[1]))
+                   + (tr(", a part of the picture") if self._region else ""),
+                   tr("Model: {}").format(self.review_model())]
+        if self._note:
+            details.append(tr("Asked: {}").format(self._note))
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(review_markdown(review, os.path.basename(self._review_path), details))
+            picture = os.path.splitext(path)[0] + ".jpg"
+            image = QtGui.QImage(self._review_path)
+            if not image.isNull():
+                image = image.convertToFormat(QtGui.QImage.Format_RGB32)
+                frame = (0.0, 0.0, float(image.width()), float(image.height()))
+                pins = [(issue["x"], issue["y"], index + 1, issue["severity"])
+                        for index, issue in enumerate(review["issues"])]
+                painter = QtGui.QPainter(image)
+                try:
+                    paint_pins(painter, frame, pins, None,
+                               max(1.0, max(image.width(), image.height()) / 900.0))
+                finally:
+                    painter.end()
+                if not image.save(picture, "JPG", 92):
+                    raise OSError(picture)
+        except OSError as e:
+            self.set_status(tr("The review could not be saved ({}).").format(e), warn=True)
+            return
+        self.set_status(tr("Review saved: {}").format(os.path.basename(path)))
+
+    # -- Text size ------------------------------------------------------------
+    def open_font_menu(self):
+        """Title bar button: the sizes of the text, of the panel itself and
+        of a review apart."""
+        menu = QtWidgets.QMenu(self)
+        menu.setStyleSheet(themed(MENU_STYLE))
+        for title, current, setter in (
+                (tr("Panel"), self._font_size, self.set_font_size),
+                (tr("Review text"), self._review_font_size, self.set_review_font_size)):
+            if not menu.isEmpty():
+                menu.addSeparator()
+            menu.addAction(title).setEnabled(False)
+            for size in FONT_SIZES:
+                action = menu.addAction("{} px".format(size))
+                action.setCheckable(True)
+                action.setChecked(size == current)
+                action.triggered.connect(lambda _=False, s=size, f=setter: f(s))
+        self._font_menu = menu              # kept: a menu without an owner is collected
+        button = self.titleBarWidget().font_button
+        menu.popup(button.mapToGlobal(QtCore.QPoint(0, button.height())))
+
+    def set_font_size(self, size):
+        if size not in FONT_SIZES:
+            return
+        self._font_size = size
+        save_text("font_size", str(size))
+        self.apply_theme()
+
+    def set_review_font_size(self, size):
+        if size not in FONT_SIZES:
+            return
+        self._review_font_size = size
+        save_text("review_font_size", str(size))
+        self.apply_theme()
+
+    def review_language(self):
+        """The language reviews are asked for in, as in LANGUAGES."""
+        return self.language_combo.currentData()
+
+    def set_review_language(self, language):
+        if language in LANGUAGES:
+            self.language_combo.setCurrentIndex(LANGUAGES.index(language))
 
     def _sync_review(self):
         """Bring the review block in line with the key, the picture and the
@@ -3123,14 +4006,20 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
             or tr("No picture chosen"))
         self.image_label.setToolTip(path)
         waiting = self._review_wait is not None
-        self.review_btn.setEnabled(has_key and bool(path) and os.path.isfile(path) and not waiting)
+        self.review_btn.setEnabled(has_key and bool(path) and os.path.isfile(path) and not waiting
+                                   and self._picture is None)   # the part is being chosen
         self.review_btn.setText(tr("Reviewing…") if waiting else tr("Review"))
         known = self._reviews.get(self._review_id(path)) if has_key and path else None
         self.review = known if isinstance(known, dict) else None
+        self.area_btn.setChecked(bool(self._region))
+        self.area_btn.setEnabled(bool(path) and os.path.isfile(path))
+        self.save_btn.setVisible(self.review is not None)
+        self._issue = None
         self._fill_review()
 
     def _review_id(self, path):
-        return review_id(path, self.language_combo.currentText(), self._provider, self._model)
+        return review_id(path, self.review_language(), self._provider, self._model,
+                         self._focus, self._region, self._note)
 
     def _fill_review(self):
         if not self._key:
@@ -3144,34 +4033,41 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
         else:
             note = tr("Press Review to send this picture")
         self.review_rows = review_rows(self.review) if self.review else []
-        self._fill_rows(self.review_layout, self.review_rows, note)
+        self._issue_rows = {}
+        self._fill_rows(self.review_layout, self.review_rows, note, review=True)
+        self._mark_issue()
         self._show_pins()
 
     def _show_pins(self):
         pins = []
-        if self.review and self.pins_btn.isChecked():
+        on = bool(self.review) and self.pins_btn.isChecked()
+        if on:
             pins = [(issue["x"], issue["y"], index + 1, issue["severity"])
                     for index, issue in enumerate(self.review["issues"])]
-        self.overlay.set_pins(pins)
+        # The part the review is about is outlined with its pins.
+        self.overlay.set_pins(pins, self._issue if on else None, self._region if on else None)
 
     def start_review(self):
         """Send the chosen picture; the answer arrives in _review_done."""
         path = self._review_path
-        if not self._key or self._review_wait is not None:
+        if not self._key or self._review_wait is not None or self._picture is not None:
             return
-        language = self.language_combo.currentText()
+        language = self.review_language()
         try:
             if not path or not os.path.isfile(path):
                 raise ReviewError(tr("Review: the picture is not there any more."))
             image_b64, media_type, size = encode_image(path)
+            closeup = encode_image(path, region=self._region)[:2] if self._region else None
         except ReviewError as e:
             self.set_status(str(e), warn=True)
             return
         grids = [g[1] for g in GRIDS if self.state["grids"][g[0]]["on"] and g[0] != "crop"]
-        context = review_context(size[0], size[1], [h["text"] for h in self.hints], grids)
+        context = review_context(size[0], size[1], [h["text"] for h in self.hints], grids,
+                                 self._focus, self._region, self._note)
         self._review_wait = self._review_id(path)
         self._reviewer.start(self._review_wait, self._key, image_b64, media_type,
-                             context, language, self._provider, self._model)
+                             context, language, self._provider, self._model,
+                             self._focus, closeup)
         self._sync_review()
         self.set_status(tr("Picture sent for review"))
 
@@ -3190,6 +4086,8 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
     def closeEvent(self, event):
         self._camera_timer.stop()
         self._review_wait = None
+        if self._picture is not None:
+            self._picture.reject()
         self.overlay.set_pins([])
         self.overlay.set_items([])
         self.overlay.deleteLater()
@@ -3211,7 +4109,8 @@ def default_state():
     return {
         "grids": dict((key, {"on": False, "color": color, "variant": 0})
                       for key, _title, color, _variants, _tip in GRIDS),
-        "divs": [4, 4], "crop": "1:1", "crop_scale": 100, "opacity": 100, "width": 1,
+        "divs": [4, 4], "crop": "1:1", "crop_scale": 100, "crop_shift": [0.0, 0.0],
+        "opacity": 100, "width": 1,
     }
 
 
@@ -3250,6 +4149,7 @@ def load_state():
         pass
     if saved.get("crop") in dict(CROPS):
         state["crop"] = saved["crop"]
+    state["crop_shift"] = list(tidy_shift(saved.get("crop_shift")))
     return state
 
 
@@ -3272,6 +4172,31 @@ def save_text(key, value):
         _settings().setValue(key, value)
     except Exception as e:
         print("Composer: could not save a setting ({})".format(e))
+
+
+def load_region():
+    """The part of the picture to review that was last chosen, or None."""
+    try:
+        return tidy_region(json.loads(load_text("review_region") or "null"))
+    except ValueError:
+        return None
+
+
+def load_review_font_size():
+    """Size of the text of a review: the one chosen, else the panel's."""
+    try:
+        size = int(load_text("review_font_size") or 0)
+    except ValueError:
+        size = 0
+    return size if size in FONT_SIZES else load_font_size()
+
+
+def load_font_size():
+    try:
+        size = int(load_text("font_size") or FONT_SIZES[0])
+    except ValueError:
+        size = FONT_SIZES[0]
+    return size if size in FONT_SIZES else FONT_SIZES[0]
 
 
 def load_review_account():
@@ -3304,8 +4229,10 @@ def load_ui_language():
 
 
 def load_language():
-    """Language of the reviews: the one chosen, else the one of the panel."""
-    saved = load_text("review_language")
+    """Language of the reviews: the one of the panel, unless another was
+    chosen while the panel was in this language. The choice is kept per
+    language of the panel, so switching the panel switches the reviews too."""
+    saved = load_text("review_language_" + LANG)
     if saved in LANGUAGES:
         return saved
     return {"ru": "Russian", "uk": "Ukrainian"}.get(LANG, "English")

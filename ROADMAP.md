@@ -4,8 +4,6 @@ What is planned, roughly in this order. Nothing here is promised or dated.
 
 ## The crop
 
-- **Moving the crop.** Today it shrinks around the middle of the frame. Next: drag it off
-  centre, to try a crop that takes more from one side.
 - **Grids inside the crop.** Draw the grids for the cropped frame, not the full one, so a
   crop can be composed before the render size is changed.
 - **Apply the crop**: set the render size and shift or zoom the camera to match.
@@ -21,8 +19,9 @@ What is planned, roughly in this order. Nothing here is promised or dated.
 
 ## Render review
 
-- **Reviews of a service checked against the service.** The requests follow each service's
-  documentation as read on 2026-11-30; model names change, so the model is a field.
+- **Reviews of a service checked against the service.** Done for Claude; the requests to
+  the others follow each service's documentation as read on 2026-11-30 and are yet to be
+  tried live. Model names change, so the model is a field.
 - **From a review to the scene**: select the object an issue is about, where it can be
   found from the point of the frame.
 - **Compare two renders** of the same shot, before and after.
