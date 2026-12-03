@@ -57,7 +57,8 @@ Everything in step 1 works without a network and without any key.
 - Interface in **English, Ukrainian and Russian** (button in the title bar); the size of
   the text is set apart for the panel and for the reviews (*Aa*).
 - **Dark and light** palettes, picked from the 3ds Max colour scheme or with the button in
-  the title bar. Rolls up into its title bar.
+  the title bar. Rolls up into its title bar. The *Whole frame* and *Render review* blocks
+  start folded: click a heading to open it.
 
 | Action | How |
 | --- | --- |

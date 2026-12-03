@@ -62,10 +62,54 @@ def near(a, b, eps=1e-6):
     return abs(a - b) <= eps
 
 
-def open_panel():
+def open_panel(unfold=True):
+    """Open the panel anew. Its blocks that start folded are unfolded for the
+    checks, which look at what is in them."""
     rt.python.ExecuteFile(SRC)
     mod = sys.modules.get("adtools_composer")
-    return mod, getattr(mod, "composer", None)
+    panel = getattr(mod, "composer", None)
+    if unfold and panel is not None:
+        for key in panel._sections:
+            panel.set_section(key, True)
+    return mod, panel
+
+
+def section_checks(mod, panel):
+    """The blocks under the hints start folded and unfold at a click."""
+    review_body = panel.review_card.parentWidget()
+    frame_card = panel.frame_layout.parentWidget()
+    check("sections: the frame check and the render review start folded",
+          sorted(panel._sections) == ["frame", "review"]
+          and not panel.section_open("frame") and not panel.section_open("review")
+          and frame_card.isHidden() and panel.frame_btn.isHidden() and review_body.isHidden()
+          and panel.key_btn.parentWidget().isHidden())
+    folded = panel._root.sizeHint().height()
+    panel.resize(320, folded + 40)
+    pump(200)
+    pixmap = QtGui.QPixmap(panel.size())
+    panel.render(pixmap, QtCore.QPoint(0, 0))
+    pixmap.save(os.path.join(OUT, "panel_{}_folded.png".format(YEAR)))
+    button = panel._sections["review"][0]
+    check("sections: the heading is a button with an arrow",
+          button.text() == "Render review" and not button.icon().isNull())
+    button.click()
+    check("sections: a click unfolds the block and it is remembered",
+          panel.section_open("review") and not review_body.isHidden()
+          and not panel.key_btn.parentWidget().isHidden()
+          and mod.load_text("section_review") == "open" and frame_card.isHidden())
+    button.click()
+    check("sections: another click folds it again",
+          not panel.section_open("review") and review_body.isHidden()
+          and mod.load_text("section_review") == "")
+    for key in panel._sections:
+        panel.set_section(key, True)
+    check("sections: folded, the panel is shorter",
+          not frame_card.isHidden() and panel._root.sizeHint().height() > folded + 100,
+          (folded, panel._root.sizeHint().height()))
+    mod2, again = open_panel(unfold=False)
+    check("sections: a block left open is open in the next session",
+          again.section_open("frame") and again.section_open("review"))
+    return again
 
 
 def perpendicular(line_a, line_b, aspect):
@@ -1590,8 +1634,10 @@ try:
     rt.resetMaxFile(rt.name("noPrompt"))
     rt.renderWidth, rt.renderHeight = 1920, 1080
 
-    mod, panel = open_panel()
+    mod, panel = open_panel(unfold=False)
     check("panel created", panel is not None)
+    pump(300)
+    panel = section_checks(mod, panel)
     pump(300)
     geometry_checks(mod)
 

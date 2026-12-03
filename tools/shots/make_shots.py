@@ -155,6 +155,8 @@ def run():
     rt.python.ExecuteFile(SRC)
     mod = sys.modules["adtools_composer"]
     panel = mod.composer
+    for key in panel._sections:             # the blocks that start folded: shown in full,
+        panel.set_section(key, True)        # and remembered for the panel in other languages
     pump(300)
 
     scale = mod.units_per_metre()
@@ -205,7 +207,8 @@ def run():
     def scroll_to(card):
         """Bring a block of the panel under its title bar; None is the top."""
         bar = panel._scroll.verticalScrollBar()
-        bar.setValue(0 if card is None else min(bar.maximum(), max(0, card.y() - 36)))
+        top = 0 if card is None else card.mapTo(panel._root, QtCore.QPoint(0, 0)).y()
+        bar.setValue(0 if card is None else min(bar.maximum(), max(0, top - 36)))
         pump(60)
 
     def slide(caption, card=None, mirrored=False):

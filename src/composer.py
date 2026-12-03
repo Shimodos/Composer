@@ -1,5 +1,5 @@
 """
-Composer for 3ds Max  (a0.009)
+Composer for 3ds Max  (a0.010)
 
 Floating Qt panel that helps to compose a shot:
   - composition grids drawn over the viewport inside the render frame
@@ -47,7 +47,7 @@ import pymxs
 import qtmax
 from pymxs import runtime as rt
 
-VERSION = "a0.009"
+VERSION = "a0.010"
 # Render review: one call of the Claude Messages API (platform.claude.com/docs).
 # 3ds Max ships no Anthropic SDK and the panel is one file, so it is plain HTTPS.
 API_URL = "https://api.anthropic.com/v1/messages"
@@ -397,6 +397,7 @@ TR = {
         "Close": "Закрыть",
         "Nothing has been rendered yet ({}).": "Пока ничего не отрендерено ({}).",
         "Rendered picture: {}, {} x {}": "Отрендеренная картинка: {}, {} x {}",
+        "Show or hide this block": "Показать или скрыть этот блок",
         "Text size": "Размер текста",
         "Panel": "Панель",
         "Review text": "Текст разбора",
@@ -671,6 +672,7 @@ TR = {
         "Close": "Закрити",
         "Nothing has been rendered yet ({}).": "Поки нічого не відрендерено ({}).",
         "Rendered picture: {}, {} x {}": "Відрендерена картинка: {}, {} x {}",
+        "Show or hide this block": "Показати або сховати цей блок",
         "Text size": "Розмір тексту",
         "Panel": "Панель",
         "Review text": "Текст розбору",
@@ -1670,6 +1672,11 @@ QLabel { color: @text@; font: 12px "Segoe UI"; background: transparent; }
 QLabel#status { color: @text_faint@; font: 11px "Segoe UI"; }
 QLabel#caption { color: @text_faint@; font: 11px "Segoe UI"; }
 QLabel#heading { color: @text@; font: 600 12px "Segoe UI"; }
+QPushButton#section {
+    text-align: left; background: transparent; border: none; border-radius: 6px;
+    padding: 3px 6px 3px 0; color: @text@; font: 600 12px "Segoe UI";
+}
+QPushButton#section:hover { background-color: @hover@; border: none; }
 QPushButton#mini {
     padding: 3px 8px; min-height: 18px; border-radius: 6px; font: 11px "Segoe UI";
 }
@@ -1755,6 +1762,8 @@ ICONS = {
     "plus": '<path d="M12 5v14M5 12h14"/>',
     "minus": '<path d="M5 12h14"/>',
     "close": '<path d="M6 6l12 12M18 6L6 18"/>',
+    "chevron_right": '<path d="M9 6l6 6-6 6"/>',
+    "chevron_down": '<path d="M6 9l6 6 6-6"/>',
     "sun": '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2'
            'M4.900 4.900l1.400 1.400M17.700 17.700l1.400 1.400M19.100 4.900l-1.400 1.400'
            'M6.300 17.700l-1.400 1.400"/>',
@@ -3235,6 +3244,7 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
         self._picture = None                # the window of the picture while it is open
         self._mirror_dialog = None          # the window of the mirrored render
         self._steppers = []                 # [(number field, its minus, its plus)]
+        self._sections = {}                 # key: (its heading button, [what it folds away])
         self._region = load_region()        # the part of the picture to review, or None
         self._issue = None                  # the number of the issue picked, as on its pin
         self._issue_rows = {}               # number of an issue -> its row in the panel
@@ -3337,8 +3347,7 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
 
         # --- The frame as a whole: on demand, it walks the scene ---
         head = QtWidgets.QHBoxLayout()
-        heading = QtWidgets.QLabel(tr("Whole frame"))
-        heading.setObjectName("heading")
+        heading = self._section_button("frame", tr("Whole frame"))
         self.frame_btn = self._mini_button(
             tr("Check"), self.check_frame,
             tr("Look through the scene for objects the frame cuts or touches,\n"
@@ -3355,21 +3364,34 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
         self.frame_layout.setContentsMargins(10, 8, 10, 8)
         self.frame_layout.setSpacing(8)
         main_layout.addWidget(card)
+        self._sections["frame"][1].extend([self.frame_btn, card])
 
         # --- Review of a finished render (needs the user's own API key) ---
         head = QtWidgets.QHBoxLayout()
-        heading = QtWidgets.QLabel(tr("Render review"))
-        heading.setObjectName("heading")
+        heading = self._section_button("review", tr("Render review"))
         self.key_btn = self._mini_button(tr("API key…"), self.ask_key)
         self.save_btn = self._mini_button(
             tr("Save…"), self.save_review,
             tr("Save this review as a text file, with the picture and its pins next to it"))
+        # The buttons of the heading and the body of the block are each in a
+        # widget of their own: folding the block hides those two, whatever the
+        # block shows or hides inside them (see _sync_review).
+        head_buttons = QtWidgets.QWidget()
+        buttons = QtWidgets.QHBoxLayout(head_buttons)
+        buttons.setContentsMargins(0, 0, 0, 0)
+        buttons.setSpacing(6)
+        buttons.addWidget(self.save_btn)
+        buttons.addWidget(self.key_btn)
         head.addWidget(heading)
         head.addStretch()
-        head.addWidget(self.save_btn)
-        head.addWidget(self.key_btn)
+        head.addWidget(head_buttons)
         main_layout.addSpacing(4)
         main_layout.addLayout(head)
+        review_body = QtWidgets.QWidget()
+        body_layout = QtWidgets.QVBoxLayout(review_body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(8)
+        self._sections["review"][1].extend([head_buttons, review_body])
 
         self.review_tools = QtWidgets.QWidget()
         tools = QtWidgets.QGridLayout(self.review_tools)
@@ -3430,7 +3452,7 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
         self._note_timer.timeout.connect(self._sync_review)
         tools.addWidget(self.note_edit, 3, 0, 1, 3)
         tools.setColumnStretch(1, 1)
-        main_layout.addWidget(self.review_tools)
+        body_layout.addWidget(self.review_tools)
 
         card = QtWidgets.QFrame()
         card.setObjectName("card")
@@ -3441,7 +3463,10 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
         self.review_layout = QtWidgets.QVBoxLayout(card)
         self.review_layout.setContentsMargins(4, 4, 4, 4)
         self.review_layout.setSpacing(0)
-        main_layout.addWidget(card)
+        body_layout.addWidget(card)
+        main_layout.addWidget(review_body)
+        for key in self._sections:          # folded until asked for: the panel stays short
+            self.set_section(key, load_text("section_" + key) == "open", remember=False)
 
         main_layout.addStretch()
         self.status_label = QtWidgets.QLabel("")
@@ -3461,6 +3486,32 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
         # The widest row (the mirror and its gamma) and the scroll bar beside it.
         self.setMinimumSize(310, 420)
         self.resize(300, 860)
+
+    def _section_button(self, key, title):
+        """The heading of a block that folds away: a click shows or hides the
+        block under it. What it hides is added to self._sections[key][1]."""
+        button = QtWidgets.QPushButton(title)
+        button.setObjectName("section")
+        button.setCursor(Qt.PointingHandCursor)
+        button.setFocusPolicy(Qt.NoFocus)
+        button.setIconSize(QtCore.QSize(14, 14))
+        button.setToolTip(tr("Show or hide this block"))
+        button.clicked.connect(lambda _=False, k=key: self.set_section(k, not self.section_open(k)))
+        self._sections[key] = (button, [])
+        return button
+
+    def section_open(self, key):
+        return bool(self._sections[key][0].property("open"))
+
+    def set_section(self, key, on, remember=True):
+        """Unfold or fold a block of the panel; folded is how it starts."""
+        button, parts = self._sections[key]
+        button.setProperty("open", bool(on))
+        button.setIcon(make_icon("chevron_down" if on else "chevron_right", T["text_dim"]))
+        for part in parts:
+            part.setVisible(bool(on))
+        if remember:
+            save_text("section_" + key, "open" if on else "")
 
     def _mini_button(self, text, slot, tooltip=""):
         button = QtWidgets.QPushButton(text)
@@ -3728,6 +3779,9 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
                         self.mirror_btn, self.mirror_render_btn):
             control.setFixedHeight(height)
         self._size_gamma_field()
+        for key, (button, _parts) in self._sections.items():
+            button.setIcon(make_icon("chevron_down" if self.section_open(key) else "chevron_right",
+                                     T["text_dim"]))
         self.mirror_icon.setPixmap(make_icon("flip", T["text_faint"]).pixmap(64, 64))
         for spin, minus, plus in self._steppers:
             minus.setIcon(make_icon("minus", T["text_dim"]))

@@ -1,5 +1,12 @@
 # Changelog
 
+## a0.010
+
+### Panel
+- **Whole frame** and **Render review** fold away: a click on the heading shows or hides
+  the block. Both start folded, so the panel is short until they are needed; what was left
+  open is open next time.
+
 ## a0.009
 
 ### Mirror
