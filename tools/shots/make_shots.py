@@ -72,6 +72,21 @@ ANSWER = {
     "crop": "A 16:9 crop would lose part of the ceiling and keep the furniture",
 }
 
+# A sample of a review of one topic and one part of the picture (PART below).
+PART = (0.52, 0.18, 0.44, 0.62)
+ANSWER_PART = {
+    "summary": "The TV wall is evenly lit and reads flat; the plant is the only accent.",
+    "score": 6,
+    "strengths": ["Soft daylight from the left keeps the shadows open"],
+    "issues": [
+        {"title": "Flat light on the TV wall", "severity": "medium", "x": 0.70, "y": 0.42,
+         "advice": "Add a warm accent from the shelf lights, a third of the daylight"},
+        {"title": "Plant in shade", "severity": "low", "x": 0.86, "y": 0.60,
+         "advice": "Turn the nearest lamp towards it or move it into the daylight"},
+    ],
+    "crop": "",
+}
+
 
 def pump(ms=0):
     app = QtWidgets.QApplication.instance()
@@ -163,21 +178,26 @@ def run():
 
     def fake(key, image_b64, media_type, context, language, provider="anthropic", model="",
              focus="composition", closeup=None):
+        answer = ANSWER_PART if closeup else ANSWER
         return mod.parse_review({"type": "message", "stop_reason": "end_turn",
-                                 "content": [{"type": "text", "text": json.dumps(ANSWER)}]})
+                                 "content": [{"type": "text", "text": json.dumps(answer)}]})
 
     mod.request_review = fake
 
     photo = QtGui.QImage(PHOTO).convertToFormat(QtGui.QImage.Format_ARGB32)
+    photo_mirrored = photo.mirrored(True, False)
     size = (VIEW_W + PANEL_W + 48, VIEW_H + 32)
     demo = os.path.join(OUT, "demo")
     shutil.rmtree(demo, ignore_errors=True)
     os.makedirs(demo)
     captions = []
 
-    def overlay_on(painter, frame):
+    def overlay_on(painter, frame, mirrored=False):
         painter.save()
         try:
+            if mirrored:                    # as the overlay does over a mirrored viewport
+                painter.translate(2.0 * frame[0] + frame[2], 0.0)
+                painter.scale(-1.0, 1.0)
             panel.overlay.paint(painter, frame)
         finally:
             painter.restore()
@@ -188,7 +208,7 @@ def run():
         bar.setValue(0 if card is None else min(bar.maximum(), max(0, card.y() - 36)))
         pump(60)
 
-    def slide(caption, card=None):
+    def slide(caption, card=None, mirrored=False):
         for mode in ("dark", "light"):
             panel._theme_mode = mode
             panel.apply_theme()
@@ -200,8 +220,9 @@ def run():
             try:
                 painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform)
                 painter.scale(2, 2)
-                painter.drawImage(QtCore.QRect(16, 16, VIEW_W, VIEW_H), photo)
-                overlay_on(painter, (16.0, 16.0, float(VIEW_W), float(VIEW_H)))
+                painter.drawImage(QtCore.QRect(16, 16, VIEW_W, VIEW_H),
+                                  photo_mirrored if mirrored else photo)
+                overlay_on(painter, (16.0, 16.0, float(VIEW_W), float(VIEW_H)), mirrored)
                 panel.render(painter, QtCore.QPoint(VIEW_W + 32, 16))
             finally:
                 painter.end()
@@ -228,8 +249,26 @@ def run():
     panel.set_grid("crop", True)
     slide("Pick a format and shrink the crop to see how the shot could be cut in")
 
-    # --- hints from the scene ---
+    panel.set_crop("1:1")
+    panel.crop_slider.setValue(90)
+    panel.set_crop_shift(-0.9, 0.0)
+    slide("Drag the crop about the frame to try another cut")
+    panel.set_crop_shift(0.0, 0.0)
+    panel.set_crop("16:9")
+    panel.crop_slider.setValue(85)
+
+    # --- the mirror: the picture and the grids flipped, as over a live viewport ---
     panel.set_grid("crop", False)
+    panel.set_grid("spiral", True)
+    slide("The shot as it is, with the golden spiral on it")
+    panel.mirror_btn.blockSignals(True)     # the look of the button; nothing is grabbed here
+    panel.mirror_btn.setChecked(True)
+    slide("Mirror the viewport to see the shot afresh: the grids flip with it", mirrored=True)
+    panel.mirror_btn.setChecked(False)
+    panel.mirror_btn.blockSignals(False)
+    panel.set_grid("spiral", False)
+
+    # --- hints from the scene ---
     panel.set_grid("thirds", True)
     panel.poll()
     NOTES.append("camera: {}".format([h["text"] for h in panel.hints]))
@@ -262,6 +301,26 @@ def run():
     panel.poll()
     slide("After the render: an AI review of the picture, its issues as pins over the viewport",
           panel.review_layout.parentWidget())
+
+    # --- one topic, one part of the picture, the user's own wishes ---
+    panel.focus_combo.setCurrentIndex(mod.FOCUS_KEYS.index("lighting"))
+    panel.set_region(PART)
+    panel.note_edit.setPlainText("Look at the light on the TV wall. Leave the ceiling alone.")
+    panel._sync_review()
+    panel.review_btn.click()
+    end = time.time() + 5.0
+    while panel.review is None and time.time() < end:
+        pump(50)
+    if panel.review is None:
+        raise RuntimeError("the review of a part did not arrive: " + panel.status_label.text())
+    panel.select_issue(1)
+    slide("Review one topic and one part of the picture, in your own words",
+          panel.review_tools)
+    panel.select_issue(1)
+    panel.note_edit.setPlainText("")
+    panel.set_region(None)
+    panel.focus_combo.setCurrentIndex(0)
+    panel._sync_review()
 
     with open(os.path.join(demo, "demo.json"), "w", encoding="utf-8") as f:
         json.dump({"width": size[0], "height": size[1], "themes": dict(
