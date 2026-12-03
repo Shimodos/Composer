@@ -1,5 +1,21 @@
 # Changelog
 
+## a0.009
+
+### Mirror
+- **Mirror the viewport**: the shot flipped left to right over the viewport, with the
+  grids, the crop and the pins of a review flipped with it. A picture for looking at the
+  composition afresh: the mouse still works in the real view.
+- **Mirror the render**: a window with the rendered picture flipped, read from the frame
+  buffer of Corona (or of V-Ray; else the last render of 3ds Max) and refreshed while it is
+  open. The V-Ray path follows its documentation and has not been tried.
+- **Gamma** for both, 2.2 by default: 3ds Max hands these pictures out without the display
+  gamma.
+
+### Panel
+- Number fields have the panel's own minus and plus buttons in place of Qt's arrows.
+- The panel is at least 310 pixels wide.
+
 ## a0.008
 
 ### Render review

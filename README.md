@@ -39,6 +39,10 @@ Everything in step 1 works without a network and without any key.
 - **A crop you can shrink and move.** Pick a format, pull the size down to see how the shot
   could be cropped in, and drag the crop by its outline on the viewport; what it cuts off
   is shaded.
+- **A mirror.** *Viewport* shows the shot flipped left to right over the viewport, grids
+  and all, to see the composition afresh; *Render…* opens the rendered picture flipped,
+  read from the frame buffer of Corona (V-Ray is written from its documentation and not
+  tried yet). The field next to them sets the gamma of both, 2.2 by default.
 - **Camera hints** for the camera the viewport looks through: tilted horizon, converging
   verticals, lens, height. Buttons level the camera or switch on the automatic vertical
   tilt of a Corona Camera or a Physical Camera.
@@ -62,6 +66,7 @@ Everything in step 1 works without a network and without any key.
 | Flip the triangle or the spiral | arrows button on its row |
 | Shrink the crop | *Size* slider under *Crop* |
 | Move the crop | drag its outline on the viewport; *Centre* puts it back |
+| See the shot mirrored | *Viewport* and *Render…* in the mirror row under *Crop* |
 | Show an issue of a review on the viewport | click its text, or its pin |
 | Fix the horizon or the verticals | button under the hint |
 | Move decor to the grid | select it, then *To line* or *To point* |

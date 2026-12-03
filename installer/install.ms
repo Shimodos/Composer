@@ -1,4 +1,4 @@
--- Composer a0.008 -- installer
+-- Composer a0.009 -- installer
 -- 1) Copies composer.py into <userscripts>\python (a directory searched by
 --    python.ExecuteFile, per Autodesk docs "Executing Python from MAXScript").
 -- 2) Copies the multi-resolution PNG icons into <usericons>\Dark|Light.
@@ -48,7 +48,7 @@
             python.ExecuteFile ((getDir #userScripts) + "\\python\\composer.py")
         )
 
-        messageBox ("Composer a0.008 installed.\n\n" +
+        messageBox ("Composer a0.009 installed.\n\n" +
                     "Script copied to:\n" + dstFile + "\n\n" +
                     "Customize > Customize User Interface > Toolbars,\n" +
                     "Category: \"AD Tools\", drag \"Composer\" onto a toolbar.") \

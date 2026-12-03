@@ -1,4 +1,4 @@
-name "Composer a0.008"
+name "Composer a0.009"
 version 2
 run "install.ms"
 drop "install.ms"

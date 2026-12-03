@@ -1,5 +1,5 @@
 """
-Composer for 3ds Max  (a0.008)
+Composer for 3ds Max  (a0.009)
 
 Floating Qt panel that helps to compose a shot:
   - composition grids drawn over the viewport inside the render frame
@@ -47,7 +47,7 @@ import pymxs
 import qtmax
 from pymxs import runtime as rt
 
-VERSION = "a0.008"
+VERSION = "a0.009"
 # Render review: one call of the Claude Messages API (platform.claude.com/docs).
 # 3ds Max ships no Anthropic SDK and the panel is one file, so it is plain HTTPS.
 API_URL = "https://api.anthropic.com/v1/messages"
@@ -373,6 +373,30 @@ TR = {
         "Issues": "Замечания",
         "high": "важно", "medium": "средне", "low": "мелочь",
         "What works": "Что удалось",
+        "Viewport": "Вьюпорт",
+        "Show the viewport flipped left to right, with the grids.\n"
+        "It is a picture for looking: the mouse still works in the real view.":
+            "Показать вьюпорт отражённым слева направо, вместе с сетками.\n"
+            "Это картинка для просмотра: мышь по-прежнему работает в настоящем виде.",
+        "Render…": "Рендер…",
+        "Show the rendered picture flipped left to right:\n"
+        "the frame buffer of Corona or V-Ray, else the last render of 3ds Max":
+            "Показать отрендеренную картинку отражённой слева направо:\n"
+            "буфер кадра Corona или V-Ray, иначе последний рендер 3ds Max",
+        "Gamma of the mirrored viewport and render: 3ds Max hands their\n"
+        "pictures out without the display gamma. 2.2 matches the usual setting.":
+            "Гамма отражённых вьюпорта и рендера: 3ds Max отдаёт их картинки\n"
+            "без гаммы дисплея. 2.2 соответствует обычной настройке.",
+        "The viewport is shown mirrored": "Вьюпорт показан зеркально",
+        "The viewport is shown as it is": "Вьюпорт показан как есть",
+        "Mirrored render": "Зеркало рендера",
+        "Mirror": "Зеркало",
+        "Flip the picture left to right, or show it as rendered":
+            "Отразить картинку слева направо или показать как отрендерено",
+        "Refresh": "Обновить",
+        "Close": "Закрыть",
+        "Nothing has been rendered yet ({}).": "Пока ничего не отрендерено ({}).",
+        "Rendered picture: {}, {} x {}": "Отрендеренная картинка: {}, {} x {}",
         "Text size": "Размер текста",
         "Panel": "Панель",
         "Review text": "Текст разбора",
@@ -623,6 +647,30 @@ TR = {
         "Issues": "Зауваження",
         "high": "важливо", "medium": "середнє", "low": "дрібниця",
         "What works": "Що вдалося",
+        "Viewport": "В'юпорт",
+        "Show the viewport flipped left to right, with the grids.\n"
+        "It is a picture for looking: the mouse still works in the real view.":
+            "Показати в'юпорт відбитим зліва направо, разом із сітками.\n"
+            "Це картинка для перегляду: миша й далі працює у справжньому виді.",
+        "Render…": "Рендер…",
+        "Show the rendered picture flipped left to right:\n"
+        "the frame buffer of Corona or V-Ray, else the last render of 3ds Max":
+            "Показати відрендерену картинку відбитою зліва направо:\n"
+            "буфер кадру Corona або V-Ray, інакше останній рендер 3ds Max",
+        "Gamma of the mirrored viewport and render: 3ds Max hands their\n"
+        "pictures out without the display gamma. 2.2 matches the usual setting.":
+            "Гама відбитих в'юпорта й рендера: 3ds Max віддає їхні картинки\n"
+            "без гами дисплея. 2.2 відповідає звичайному налаштуванню.",
+        "The viewport is shown mirrored": "В'юпорт показано дзеркально",
+        "The viewport is shown as it is": "В'юпорт показано як є",
+        "Mirrored render": "Дзеркало рендера",
+        "Mirror": "Дзеркало",
+        "Flip the picture left to right, or show it as rendered":
+            "Відбити картинку зліва направо або показати як відрендерено",
+        "Refresh": "Оновити",
+        "Close": "Закрити",
+        "Nothing has been rendered yet ({}).": "Поки нічого не відрендерено ({}).",
+        "Rendered picture: {}, {} x {}": "Відрендерена картинка: {}, {} x {}",
         "Text size": "Розмір тексту",
         "Panel": "Панель",
         "Review text": "Текст розбору",
@@ -1649,14 +1697,19 @@ QPushButton#flat {
     min-width: 26px; max-width: 26px; min-height: 26px; max-height: 26px;
 }
 QPushButton#flat:hover { background-color: @hover@; border: none; }
-QSpinBox, QComboBox, QPlainTextEdit {
+QPushButton#step { padding: 0; border-radius: 6px; min-width: 20px; max-width: 20px; }
+QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit {
     background-color: @window@; color: @text@;
     border: 1px solid @border@; border-radius: 6px;
     padding: 3px 6px; min-height: 18px; font: 12px "Segoe UI";
     selection-background-color: @accent@; selection-color: @accent_text@;
 }
-QSpinBox:hover, QComboBox:hover, QPlainTextEdit:hover { border: 1px solid @text_faint@; }
-QSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus { border: 1px solid @accent@; }
+QSpinBox:hover, QDoubleSpinBox:hover, QComboBox:hover, QPlainTextEdit:hover {
+    border: 1px solid @text_faint@;
+}
+QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus {
+    border: 1px solid @accent@;
+}
 QComboBox QAbstractItemView {
     background-color: @surface@; color: @text@; border: 1px solid @border@;
     selection-background-color: @select@; selection-color: @text@; outline: none;
@@ -2165,6 +2218,89 @@ def cache_path():
     return os.path.join(base, "AD Tools", "Composer", "reviews.json")
 
 
+GAMMA_DEFAULT = 2.2
+GAMMA_RANGE = (1.0, 3.0)
+
+
+def tidy_gamma(value):
+    try:
+        gamma = float(value)
+    except (TypeError, ValueError):
+        return GAMMA_DEFAULT
+    if not GAMMA_RANGE[0] <= gamma <= GAMMA_RANGE[1]:
+        return GAMMA_DEFAULT
+    return round(gamma, 2)
+
+
+def gamma_table(gamma):
+    """The 256 values of a channel raised to 1 / gamma: what turns the linear
+    picture 3ds Max hands out into one that looks as the viewport does."""
+    return bytes(bytearray(int(round(255.0 * (i / 255.0) ** (1.0 / gamma))) for i in range(256)))
+
+
+def bitmap_image(bitmap, name, gamma=1.0):
+    """A 3ds Max bitmap as a QImage, or None. It goes through a file next to
+    the saved reviews: MAXScript has no quicker way to hand its pixels over.
+    The gamma is put on here, on the bytes of that file: neither
+    gw.getViewportDib gammaCorrect: nor save gamma: changes what is written
+    (tried in 3ds Max 2026)."""
+    if bitmap is None:
+        return None
+    path = os.path.join(os.path.dirname(cache_path()), name)
+    try:
+        if not os.path.isdir(os.path.dirname(path)):
+            os.makedirs(os.path.dirname(path))
+        bitmap.filename = path
+        rt.save(bitmap)
+        rt.close(bitmap)
+        if abs(gamma - 1.0) < 0.005:
+            image = QtGui.QImage(path)
+        else:
+            with open(path, "rb") as f:
+                data = f.read()
+            start = int.from_bytes(data[10:14], "little")   # where a BMP keeps its pixels
+            image = QtGui.QImage.fromData(data[:start] + data[start:].translate(gamma_table(gamma)),
+                                          "BMP")
+    except Exception as e:
+        print("Composer: could not read a picture from 3ds Max ({})".format(e))
+        return None
+    return None if image.isNull() else image
+
+
+def viewport_image(gamma=1.0):
+    """What the active viewport shows now (gw.getViewportDib), or None."""
+    try:
+        return bitmap_image(rt.gw.getViewportDib(), "viewport.bmp", gamma)
+    except Exception as e:
+        print("Composer: no picture of the viewport ({})".format(e))
+        return None
+
+
+def frame_buffer_image(gamma=1.0):
+    """(picture, where it is from) of what was rendered last: the frame
+    buffer of Corona or of V-Ray when one of them is the renderer, else the
+    last picture rendered by 3ds Max. (None, name) when there is nothing."""
+    renderer = str(rt.classOf(rt.renderers.current)).lower()
+    bitmap, source = None, "3ds Max"
+    try:
+        if "corona" in renderer:
+            source = "Corona"
+            # <value>getVfbContent <integer>channel <boolean>toneMapping <boolean>renderStamp
+            bitmap = rt.CoronaRenderer.CoronaFp.getVfbContent(0, True, False)
+        elif "v_ray" in renderer or "vray" in renderer:
+            source = "V-Ray"
+            bitmap = rt.execute("vrayVFBGetChannelBitmap 1")     # channels count from 1
+        if bitmap is None:
+            bitmap = rt.GetLastRenderedImage()
+    except Exception as e:
+        print("Composer: no picture from the frame buffer ({})".format(e))
+        return None, source
+    image = bitmap_image(bitmap, "framebuffer.bmp", gamma)  # it comes linear, as the viewport
+    if image is not None and image.width() <= 64 and image.height() <= 64:
+        image = None                    # what an empty Corona frame buffer hands out
+    return image, source
+
+
 def review_id(path, language, provider="anthropic", model="", focus="composition",
               region=None, note=""):
     """Names a review of this very file (as it is on disk now) in a language
@@ -2257,6 +2393,10 @@ class GridOverlay(QtWidgets.QWidget):
         self.crop = 1.0
         self.crop_scale = 1.0
         self.crop_shift = (0.0, 0.0)
+        self.mirror = False                 # show the viewport flipped left to right
+        self.mirror_gamma = GAMMA_DEFAULT   # put on its picture, which comes linear
+        self._mirror_image = None           # its picture, already flipped
+        self._mirror_tick = 0
         self._frame = (0.0, 0.0, 1.0, 1.0)
         self._timer = QtCore.QTimer(self)
         self._timer.setInterval(FOLLOW_INTERVAL_MS)
@@ -2266,6 +2406,20 @@ class GridOverlay(QtWidgets.QWidget):
         self.items = list(items)
         self._show_or_hide()
 
+    def set_mirror(self, on):
+        """Show the viewport flipped left to right: a picture of it, taken
+        again every few ticks, painted over it with everything this window
+        draws flipped the same way. The viewport itself is not changed."""
+        self.mirror = bool(on)
+        self._mirror_image = None
+        self._mirror_tick = 0
+        self._show_or_hide()
+
+    def grab_mirror(self):
+        image = viewport_image(self.mirror_gamma)
+        self._mirror_image = image.mirrored(True, False) if image is not None else None
+        self.update()
+
     def set_pins(self, pins, selected=None, region=None):
         self.pins = list(pins)
         self.selected = selected
@@ -2273,7 +2427,7 @@ class GridOverlay(QtWidgets.QWidget):
         self._show_or_hide()
 
     def _show_or_hide(self):
-        if self.items or self.pins or self.region:
+        if self.items or self.pins or self.region or self.mirror:
             self.follow_viewport()
             self._timer.start()
         else:
@@ -2293,9 +2447,11 @@ class GridOverlay(QtWidgets.QWidget):
         layer = self.crop_layer
         left, top, w, h = self._frame
         if self.isVisible() and w > 0 and h > 0 and any(i[0] == "crop" for i in self.items):
-            layer.place(self.geometry(), self._frame,
-                        crop_rect(w / h, self.crop, self.crop_scale, self.crop_shift),
-                        self.crop_shift)
+            crop = crop_rect(w / h, self.crop, self.crop_scale, self.crop_shift)
+            if self.mirror:                 # the layers lie where the flipped picture has them
+                crop = (1.0 - crop[0] - crop[2],) + tuple(crop[1:])
+            layer.flip = self.mirror
+            layer.place(self.geometry(), self._frame, crop, self.crop_shift)
             if not layer.isVisible():
                 layer.show()
                 if self.pin_layer.isVisible():      # the pins stay on top
@@ -2304,7 +2460,9 @@ class GridOverlay(QtWidgets.QWidget):
             layer.hide()
         layer = self.pin_layer
         if self.isVisible() and self.pins:
-            layer.place(self.geometry(), self._frame, self.pins, self.selected)
+            pins = [(1.0 - u, v, number, severity) for u, v, number, severity in self.pins] \
+                if self.mirror else self.pins
+            layer.place(self.geometry(), self._frame, pins, self.selected)
             if not layer.isVisible():
                 layer.show()
         elif layer.isVisible():
@@ -2333,6 +2491,10 @@ class GridOverlay(QtWidgets.QWidget):
         if not self.isVisible():
             self.show()
         self._place_pins()
+        if self.mirror:                     # a fresh picture every other tick
+            if self._mirror_tick % 2 == 0:
+                self.grab_mirror()
+            self._mirror_tick += 1
 
     def paint(self, painter, frame, pins=True):
         """Draw the grids into the frame (left, top, w, h) of the painter."""
@@ -2401,6 +2563,11 @@ class GridOverlay(QtWidgets.QWidget):
         # A Python exception while a QPainter is active crashes Max: always end it.
         painter = QtGui.QPainter(self)
         try:
+            if self.mirror and self._mirror_image is not None:
+                painter.drawImage(QtCore.QRectF(self.rect()), self._mirror_image)
+                left, _top, w, _h = self._frame     # the grids flip with the picture
+                painter.translate(2.0 * left + w, 0.0)
+                painter.scale(-1.0, 1.0)
             self.paint(painter, self._frame, pins=False)    # on screen the pin layer has them
         except Exception as e:
             print("Composer: drawing failed ({})".format(e))
@@ -2517,6 +2684,7 @@ class CropLayer(QtWidgets.QWidget):
         self._room = (0.0, 0.0)                     # pixels the crop can go each way
         self._shift = (0.0, 0.0)
         self._drag = None                           # (x, y, shift) where a drag began
+        self.flip = False                           # the viewport is shown mirrored
 
     def place(self, rect, frame, crop, shift):
         """Lie over the overlay (rect on screen) with the band on the crop
@@ -2546,7 +2714,7 @@ class CropLayer(QtWidgets.QWidget):
             return
         x0, y0, (sx, sy) = self._drag
         if self._room[0] >= 1.0:
-            sx += (x - x0) / self._room[0]
+            sx += (x0 - x if self.flip else x - x0) / self._room[0]
         if self._room[1] >= 1.0:
             sy += (y - y0) / self._room[1]
         self.moved.emit(*tidy_shift((sx, sy)))
@@ -2807,6 +2975,105 @@ class RegionCanvas(QtWidgets.QWidget):
             painter.end()
 
 
+class PictureView(QtWidgets.QWidget):
+    """A picture as large as fits, in the middle, flipped left to right
+    when asked to."""
+
+    def __init__(self, parent=None):
+        super(PictureView, self).__init__(parent)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
+        self._image = None
+        self._shown = None                  # the picture at the size it is on show
+        self.mirrored = True
+
+    def set_image(self, image, mirrored=None):
+        if mirrored is not None:
+            self.mirrored = bool(mirrored)
+        self._image = image
+        self._shown = None
+        self.updateGeometry()
+        self.update()
+
+    def image(self):
+        """The picture as it is shown (flipped or not), or None."""
+        if self._image is None:
+            return None
+        return self._image.mirrored(True, False) if self.mirrored else self._image
+
+    def sizeHint(self):
+        if self._image is None:
+            return QtCore.QSize(640, 400)
+        return self._image.size().scaled(900, 620, Qt.KeepAspectRatio)
+
+    def minimumSizeHint(self):
+        return QtCore.QSize(240, 160)
+
+    def paintEvent(self, event):
+        painter = QtGui.QPainter(self)
+        try:
+            if self._image is None:
+                return
+            size = self._image.size().scaled(self.size(), Qt.KeepAspectRatio)
+            if self._shown is None or self._shown.size() != size:
+                self._shown = self.image().scaled(size, Qt.IgnoreAspectRatio,
+                                                  Qt.SmoothTransformation)
+            painter.drawImage((self.width() - size.width()) // 2,
+                              (self.height() - size.height()) // 2, self._shown)
+        except Exception as e:
+            print("Composer: drawing failed ({})".format(e))
+        finally:
+            painter.end()
+
+
+class MirrorDialog(QtWidgets.QDialog):
+    """What was rendered last, flipped left to right: the frame buffer of
+    Corona or V-Ray, read again every couple of seconds while this is open."""
+
+    def __init__(self, parent, gamma=GAMMA_DEFAULT):
+        super(MirrorDialog, self).__init__(parent)
+        self.gamma = gamma                  # the panel's, see set_mirror_gamma
+        self.setWindowTitle(tr("Mirrored render"))
+        self.setStyleSheet(themed(DIALOG_STYLE))
+        self.view = PictureView(self)
+        self.caption = QtWidgets.QLabel("")
+        self.caption.setObjectName("caption")
+        self.flip_btn = QtWidgets.QPushButton(tr("Mirror"))
+        self.flip_btn.setCheckable(True)
+        self.flip_btn.setChecked(True)
+        self.flip_btn.setToolTip(tr("Flip the picture left to right, or show it as rendered"))
+        self.flip_btn.toggled.connect(lambda on: self.view.set_image(self.view._image, on))
+        refresh = QtWidgets.QPushButton(tr("Refresh"))
+        refresh.clicked.connect(self.refresh)
+        close = QtWidgets.QPushButton(tr("Close"))
+        close.clicked.connect(self.reject)
+        buttons = QtWidgets.QHBoxLayout()
+        buttons.addWidget(self.flip_btn)
+        buttons.addWidget(refresh)
+        buttons.addStretch()
+        buttons.addWidget(close)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 12)
+        layout.setSpacing(10)
+        layout.addWidget(self.caption)
+        layout.addWidget(self.view, 1)
+        layout.addLayout(buttons)
+        self._timer = QtCore.QTimer(self)
+        self._timer.setInterval(2000)
+        self._timer.timeout.connect(self.refresh)
+        self.finished.connect(lambda _result: self._timer.stop())
+        self.refresh()
+        self._timer.start()
+
+    def refresh(self):
+        image, source = frame_buffer_image(self.gamma)
+        if image is None:
+            self.caption.setText(tr("Nothing has been rendered yet ({}).").format(source))
+        else:
+            self.caption.setText(tr("Rendered picture: {}, {} x {}").format(
+                source, image.width(), image.height()))
+        self.view.set_image(image)
+
+
 class RegionDialog(QtWidgets.QDialog):
     """Picks the part of the picture a review is about."""
 
@@ -2966,6 +3233,8 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
         self._focus = focus_info(load_text("review_kind"))[0]       # what a review is about
         self._note = tidy_note(load_text("review_note"))            # the user's wishes for it
         self._picture = None                # the window of the picture while it is open
+        self._mirror_dialog = None          # the window of the mirrored render
+        self._steppers = []                 # [(number field, its minus, its plus)]
         self._region = load_region()        # the part of the picture to review, or None
         self._issue = None                  # the number of the issue picked, as on its pin
         self._issue_rows = {}               # number of an issue -> its row in the panel
@@ -3018,6 +3287,7 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
                 rows.addLayout(self._divs_row())
             elif key == "crop":
                 rows.addLayout(self._crop_size_row())
+        rows.addLayout(self._mirror_row())
         main_layout.addWidget(card)
 
         self.opacity_slider = self._slider(20, 100, self.state["opacity"], self.set_opacity)
@@ -3188,7 +3458,8 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
         scroll.setWidget(root)
         self._scroll = scroll
         self.setWidget(scroll)
-        self.setMinimumSize(270, 420)
+        # The widest row (the mirror and its gamma) and the scroll bar beside it.
+        self.setMinimumSize(310, 420)
         self.resize(300, 860)
 
     def _mini_button(self, text, slot, tooltip=""):
@@ -3257,9 +3528,125 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
                             else tr("Lines across the height"))
             spin.valueChanged.connect(lambda _value, s=self: s._divs_changed())
             row.addWidget(label)
-            row.addWidget(spin, 1)
+            row.addWidget(self._stepper(spin), 1)
             self.div_spins.append(spin)
         return row
+
+    def _stepper(self, spin):
+        """A number field with the panel's own minus and plus buttons next to
+        it, in place of the arrows Qt draws: returns the three as one widget."""
+        spin.setButtonSymbols(QtWidgets.QAbstractSpinBox.NoButtons)
+        spin.setAlignment(Qt.AlignCenter)
+        box = QtWidgets.QWidget()
+        layout = QtWidgets.QHBoxLayout(box)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+        layout.addWidget(spin, 1)
+        buttons = []
+        for step in (spin.stepDown, spin.stepUp):
+            button = QtWidgets.QPushButton()
+            button.setObjectName("step")
+            button.setCursor(Qt.PointingHandCursor)
+            button.setFocusPolicy(Qt.NoFocus)
+            button.setAutoRepeat(True)
+            button.setIconSize(QtCore.QSize(12, 12))
+            button.clicked.connect(step)
+            layout.addWidget(button)
+            buttons.append(button)
+        self._steppers.append((spin, buttons[0], buttons[1]))   # themed in apply_theme
+        return box
+
+    def _mirror_row(self):
+        """Under the grids: the shot flipped left to right, to see it afresh."""
+        row = QtWidgets.QHBoxLayout()
+        row.setContentsMargins(4, 6, 0, 4)
+        row.setSpacing(6)
+        label = QtWidgets.QLabel()          # the flip icon, painted in apply_theme
+        label.setFixedSize(16, 16)
+        label.setScaledContents(True)
+        label.setToolTip(tr("Mirror"))
+        self.mirror_icon = label
+        self.mirror_btn = self._mini_button(
+            tr("Viewport"), None,
+            tr("Show the viewport flipped left to right, with the grids.\n"
+               "It is a picture for looking: the mouse still works in the real view."))
+        self.mirror_btn.setCheckable(True)
+        self.mirror_btn.toggled.connect(self.set_mirror)
+        self.mirror_render_btn = self._mini_button(
+            tr("Render…"), self.show_render_mirror,
+            tr("Show the rendered picture flipped left to right:\n"
+               "the frame buffer of Corona or V-Ray, else the last render of 3ds Max"))
+        # The gamma of the mirrored viewport, on the same row.
+        gamma_tip = tr("Gamma of the mirrored viewport and render: 3ds Max hands their\n"
+                       "pictures out without the display gamma. 2.2 matches the usual setting.")
+        gamma_label = QtWidgets.QLabel(u"γ")
+        gamma_label.setObjectName("caption")
+        gamma_label.setToolTip(gamma_tip)
+        self.gamma_spin = QtWidgets.QDoubleSpinBox()
+        self.gamma_spin.setRange(*GAMMA_RANGE)
+        self.gamma_spin.setSingleStep(0.1)
+        self.gamma_spin.setDecimals(1)
+        self.gamma_spin.setValue(tidy_gamma(load_text("mirror_gamma") or GAMMA_DEFAULT))
+        self._size_gamma_field()
+        self.gamma_spin.setToolTip(gamma_tip)
+        self.gamma_spin.valueChanged.connect(self.set_mirror_gamma)
+        self.overlay.mirror_gamma = self.gamma_spin.value()
+        row.addWidget(label)
+        row.addWidget(self.mirror_btn)
+        row.addWidget(self.mirror_render_btn)
+        row.addStretch()
+        row.addWidget(gamma_label)
+        row.addWidget(self._stepper(self.gamma_spin))
+        return row
+
+    def _size_gamma_field(self):
+        """As wide as its number at the size of text in use, with the padding
+        and the border of the stylesheet (6 + 6 + 1 + 1) and a little air."""
+        font = QtGui.QFont("Segoe UI")
+        font.setPixelSize(self._font_size)
+        metrics = QtGui.QFontMetrics(font)
+        widest = max(metrics.boundingRect(text).width() for text in ("8,8", "8.8"))
+        self.gamma_spin.setFixedWidth(widest + 20)
+
+    def set_mirror_gamma(self, value):
+        gamma = tidy_gamma(value)
+        if abs(self.gamma_spin.value() - gamma) > 0.001:
+            self.gamma_spin.setValue(gamma)             # comes back here through valueChanged
+            return
+        self.overlay.mirror_gamma = gamma
+        save_text("mirror_gamma", str(gamma))
+        if self.overlay.mirror:
+            self.overlay.grab_mirror()
+        if self._mirror_dialog is not None:
+            self._mirror_dialog.gamma = gamma
+            self._mirror_dialog.refresh()
+
+    def set_mirror(self, on):
+        """The Mirror viewport button. Not remembered: a session starts with
+        the viewport as it is."""
+        if self.mirror_btn.isChecked() != bool(on):
+            self.mirror_btn.setChecked(bool(on))        # comes back here through toggled
+            return
+        if on:
+            show_safe_frame()
+        self.overlay.set_mirror(on)
+        self.set_status(tr("The viewport is shown mirrored") if on
+                        else tr("The viewport is shown as it is"))
+
+    def show_render_mirror(self):
+        """The Mirror render button: the frame buffer flipped, in a window
+        that stays open next to the panel."""
+        if self._mirror_dialog is not None:
+            self._mirror_dialog.raise_()
+            self._mirror_dialog.activateWindow()
+            self._mirror_dialog.refresh()
+            return
+        dialog = MirrorDialog(self, self.overlay.mirror_gamma)
+        dialog.setModal(False)
+        dialog.setAttribute(Qt.WA_DeleteOnClose, True)
+        dialog.finished.connect(lambda _result: setattr(self, "_mirror_dialog", None))
+        self._mirror_dialog = dialog
+        dialog.show()
 
     def _crop_size_row(self):
         """Under the crop: how large it is. Making it smaller shows how the
@@ -3333,11 +3720,20 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
             'QLabel {{ font: {}px "Segoe UI"; }} QLabel#caption {{ font: {}px "Segoe UI"; }}'.format(
                 self._review_font_size, self._font_size - 1))
         self.note_edit.setFixedHeight(3 * line_height(self._font_size) + 14)   # three lines
-        # The buttons that share a row with a list are as tall as the list.
-        self.language_combo.ensurePolished()
-        height = self.language_combo.sizeHint().height()
-        for button in (self.review_btn, self.pins_btn, self.area_btn):
-            button.setFixedHeight(height)
+        # The buttons that share a row with a list are as tall as the list: a
+        # line of text, the padding and the border of the stylesheet.
+        height = max(18, line_height(self._font_size)) + 8
+        for control in (self.review_btn, self.pins_btn, self.area_btn,
+                        self.language_combo, self.focus_combo,
+                        self.mirror_btn, self.mirror_render_btn):
+            control.setFixedHeight(height)
+        self._size_gamma_field()
+        self.mirror_icon.setPixmap(make_icon("flip", T["text_faint"]).pixmap(64, 64))
+        for spin, minus, plus in self._steppers:
+            minus.setIcon(make_icon("minus", T["text_dim"]))
+            plus.setIcon(make_icon("plus", T["text_dim"]))
+            for control in (spin, minus, plus):
+                control.setFixedHeight(height)
         for key in GRID_KEYS:
             self._paint_swatch(key)
             flip = self.rows[key]["flip"]
@@ -3430,6 +3826,7 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
     def all_off(self):
         for key in GRID_KEYS:
             self.set_grid(key, False)
+        self.set_mirror(False)
 
     def next_variant(self, key):
         """Flip button of a grid: the next of its orientations."""
@@ -4088,6 +4485,9 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
         self._review_wait = None
         if self._picture is not None:
             self._picture.reject()
+        if self._mirror_dialog is not None:
+            self._mirror_dialog.reject()
+        self.overlay.set_mirror(False)
         self.overlay.set_pins([])
         self.overlay.set_items([])
         self.overlay.deleteLater()

@@ -1308,6 +1308,166 @@ def crop_checks(mod, panel):
     check("crop: the size is remembered", mod.load_state()["crop_scale"] == 55)
 
 
+def mirror_checks(mod, panel):
+    """The viewport and the rendered picture flipped left to right."""
+    overlay = panel.overlay
+
+    # --- the viewport ---
+    linear = mod.viewport_image()
+    check("mirror: the viewport gives its picture",
+          linear is not None and linear.width() > 16 and linear.height() > 16)
+    check("gamma: starts at 2.2, on the panel and on the overlay",
+          panel.gamma_spin.value() == 2.2 and overlay.mirror_gamma == 2.2)
+    table = mod.gamma_table(2.2)
+    check("gamma: the table lifts the middle and keeps the ends",
+          (table[0], table[255], len(table)) == (0, 255, 256) and table[55] == 127, table[55])
+    straight = mod.viewport_image(2.2)
+    spot = (linear.width() // 2, linear.height() // 2)
+    before, after = QtGui.QColor(linear.pixel(*spot)), QtGui.QColor(straight.pixel(*spot))
+    check("gamma: it is put on the picture of the viewport",
+          straight.size() == linear.size()
+          and (after.red(), after.green(), after.blue())
+          == (table[before.red()], table[before.green()], table[before.blue()]),
+          (before.name(), after.name()))
+    # --- the panel's own minus and plus at every number field ---
+    spins = [s for s, _m, _p in panel._steppers]
+    check("steppers: every number field of the panel has them, Qt's arrows are gone",
+          set(spins) == set(panel.div_spins + [panel.gamma_spin])
+          and all(s.buttonSymbols() == QtWidgets.QAbstractSpinBox.NoButtons for s in spins)
+          and sorted(panel.findChildren(QtWidgets.QAbstractSpinBox), key=id) == sorted(spins, key=id))
+    spin, minus, plus = [t for t in panel._steppers if t[0] is panel.gamma_spin][0]
+    plus.click()
+    up = panel.gamma_spin.value()
+    minus.click()
+    minus.click()
+    check("steppers: plus and minus step the field",
+          near(up, 2.3) and near(panel.gamma_spin.value(), 2.1) and near(overlay.mirror_gamma, 2.1),
+          (up, panel.gamma_spin.value()))
+    plus.click()
+    for size in (12, 16):
+        panel.set_font_size(size)
+        font = QtGui.QFont("Segoe UI")
+        font.setPixelSize(size)
+        need = QtGui.QFontMetrics(font).boundingRect("8,8").width() + 14    # padding and border
+        check("gamma: its field is wide enough for the number at {} px".format(size),
+              panel.gamma_spin.width() >= need + 4, (panel.gamma_spin.width(), need))
+    panel.set_font_size(12)
+    spin, minus, plus = [t for t in panel._steppers if t[0] is panel.gamma_spin][0]
+    check("steppers: as tall as their field, with the panel's icons",
+          minus.height() == plus.height() == spin.height() and not minus.icon().isNull()
+          and not plus.icon().isNull(), (minus.height(), spin.height()))
+    before = panel.div_spins[0].value()
+    [t for t in panel._steppers if t[0] is panel.div_spins[0]][0][2].click()
+    check("steppers: the divisions of the custom grid too",
+          panel.div_spins[0].value() == before + 1 and panel.state["divs"][0] == before + 1)
+    panel.div_spins[0].setValue(before)
+    check("mirror: one row under the crop: both buttons and the gamma",
+          panel.mirror_btn.y() == panel.mirror_render_btn.y()
+          and abs(spin.parentWidget().y() - panel.mirror_btn.y()) <= 1
+          and panel.mirror_btn.height() == spin.height(),
+          (panel.mirror_btn.y(), spin.parentWidget().y(), panel.mirror_btn.height(), spin.height()))
+    root = panel._root
+    card_rows = panel.mirror_btn.parentWidget().layout()
+    check("panel: fits its narrowest width, with the scroll bar",
+          root.minimumSizeHint().width() <= panel.minimumWidth() - 14 and panel.minimumWidth() == 310,
+          (root.minimumSizeHint().width(),
+           [root.layout().itemAt(i).minimumSize().width() for i in range(root.layout().count())],
+           [card_rows.itemAt(i).minimumSize().width() for i in range(card_rows.count())]))
+    check("gamma: only what the panel offers, else 2.2",
+          mod.tidy_gamma("1.8") == 1.8 and mod.tidy_gamma(9) == 2.2 and mod.tidy_gamma("x") == 2.2)
+    check("mirror: starts off", not overlay.mirror and not panel.mirror_btn.isChecked()
+          and overlay._mirror_image is None)
+    panel.mirror_btn.click()
+    check("mirror: the button switches it on, the overlay is on show for it alone",
+          overlay.mirror and panel.mirror_btn.isChecked() and overlay._timer.isActive()
+          and panel.status_label.text() == "The viewport is shown mirrored")
+    overlay.grab_mirror()
+    flipped = overlay._mirror_image
+    w, y = straight.width(), straight.height() // 2
+    check("mirror: the picture of the viewport is flipped left to right",
+          flipped is not None and flipped.size() == straight.size()
+          and all(flipped.pixel(x, y) == straight.pixel(w - 1 - x, y) for x in (0, 7, w // 3, w - 1)))
+    panel.gamma_spin.setValue(1.0)
+    check("gamma: the field sets it, the mirror is taken anew and it is remembered",
+          overlay.mirror_gamma == 1.0 and mod.load_text("mirror_gamma") == "1.0"
+          and overlay._mirror_image.pixel(w - 1 - spot[0], spot[1]) == linear.pixel(*spot))
+    panel.gamma_spin.setValue(2.2)
+    panel.set_grid("crop", True)
+    panel.set_crop_shift(-1.0, 0.0)
+    layer = overlay.crop_layer
+    layer.flip = True                   # as the overlay sets it while mirrored
+    layer.place(QtCore.QRect(0, 0, 1000, 600), (100.0, 50.0, 800.0, 450.0),
+                mod.crop_rect(800.0 / 450.0, 1.0, 0.55, (1.0, 0.0)), (-1.0, 0.0))
+    layer.begin(700, 300)
+    layer.drag(700 - 138, 300)          # to the left on screen is to the right in the scene
+    layer.end()
+    check("mirror: the crop is dragged the way it is seen",
+          near(panel.state["crop_shift"][0], -1.0 + 138 / 276.25, 0.001), panel.state["crop_shift"])
+    layer.flip = False
+    panel.set_crop_shift(0.0, 0.0)
+    panel.set_grid("crop", False)
+    check("mirror: stays on without a grid", overlay.mirror and overlay._timer.isActive())
+    panel.all_off()
+    check("mirror: All off takes it off too",
+          not overlay.mirror and not panel.mirror_btn.isChecked() and overlay._mirror_image is None
+          and panel.status_label.text() == "The viewport is shown as it is",
+          (overlay.mirror, panel.mirror_btn.isChecked(), panel.status_label.text()))
+    check("mirror: it is not kept between sessions", "mirror" not in mod.load_state())
+
+    # --- the rendered picture ---
+    image, source = mod.frame_buffer_image()
+    check("render mirror: nothing rendered, nothing to show", image is None, (image, source))
+    real = mod.frame_buffer_image
+    sample = QtGui.QImage(200, 100, QtGui.QImage.Format_RGB32)
+    sample.fill(QtGui.QColor("#202020"))
+    painter = QtGui.QPainter(sample)
+    try:
+        painter.fillRect(0, 0, 50, 100, QtGui.QColor("#ff0000"))    # red on the left
+    finally:
+        painter.end()
+    answer = [(sample, "Corona")]
+    asked = []
+
+    def fake_buffer(gamma=1.0):
+        asked.append(gamma)
+        return answer[0]
+
+    mod.frame_buffer_image = fake_buffer
+    try:
+        panel.mirror_render_btn.click()
+        dialog = panel._mirror_dialog
+        shown = dialog.view.image()
+        check("render mirror: the frame buffer is read with the gamma of the panel",
+              asked == [2.2] and dialog.gamma == 2.2, asked)
+        panel.gamma_spin.setValue(1.8)
+        check("render mirror: another gamma reads it anew",
+              asked == [2.2, 1.8] and dialog.gamma == 1.8, asked)
+        panel.gamma_spin.setValue(2.2)
+        check("render mirror: the frame buffer is shown flipped, the panel stays free",
+              dialog.isVisible() and not dialog.isModal() and dialog.flip_btn.isChecked()
+              and QtGui.QColor(shown.pixel(190, 50)).red() == 255
+              and QtGui.QColor(shown.pixel(10, 50)).red() < 60
+              and dialog.caption.text() == "Rendered picture: Corona, 200 x 100", dialog.caption.text())
+        dialog.flip_btn.click()
+        check("render mirror: and as rendered",
+              QtGui.QColor(dialog.view.image().pixel(10, 50)).red() == 255)
+        dialog.flip_btn.click()
+        dialog.resize(700, 500)
+        pump(100)
+        dialog.grab().save(os.path.join(OUT, "mirror_render_{}.png".format(YEAR)))
+        panel.mirror_render_btn.click()
+        check("render mirror: a second click keeps the one window", panel._mirror_dialog is dialog)
+        answer[0] = (None, "Corona")
+        dialog.refresh()
+        check("render mirror: an empty frame buffer is said so",
+              dialog.view.image() is None
+              and dialog.caption.text() == "Nothing has been rendered yet (Corona).", dialog.caption.text())
+        dialog.reject()
+        check("render mirror: closed", panel._mirror_dialog is None and not dialog._timer.isActive())
+    finally:
+        mod.frame_buffer_image = real
+
+
 def language_checks(mod, panel):
     import ast
     import re
@@ -1510,6 +1670,7 @@ try:
     mod, panel = review_checks(mod, panel)
     review_tools_checks(mod, panel)
     crop_checks(mod, panel)
+    mirror_checks(mod, panel)
     panel = language_checks(mod, panel)
     main_window = panel.parentWidget()
     panel.resize(320, 1500)
