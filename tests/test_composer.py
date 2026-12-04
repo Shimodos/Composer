@@ -74,6 +74,21 @@ def open_panel(unfold=True):
     return mod, panel
 
 
+def button_checks(mod, panel):
+    """Every button of the panel takes a click anywhere on it, its padding
+    included (Qt 5.15 drops those clicks on a styled QPushButton)."""
+    # By name: the panel may come from a later load of the module than `mod`.
+    plain = [b for b in panel.findChildren(QtWidgets.QPushButton) if type(b).__name__ != "Button"]
+    check("buttons: all of the panel's are the kind that take a click anywhere",
+          not plain, [b.text() or b.objectName() for b in plain])
+    button = panel.flip_buttons["y"]
+    w, h = button.width(), button.height()
+    edges = [(1, 1), (w - 2, h // 2), (w // 2, h - 2), (2, h // 2)]
+    check("buttons: a click near the edge counts",
+          all(button.hitButton(QtCore.QPoint(x, y)) for x, y in edges)
+          and not button.hitButton(QtCore.QPoint(w + 2, h // 2)), (w, h))
+
+
 def section_checks(mod, panel):
     """The blocks under the hints start folded and unfold at a click."""
     review_body = panel.review_card.parentWidget()
@@ -181,6 +196,128 @@ def hint(panel, key):
         if item["key"] == key:
             return item
     return None
+
+
+def flip_checks(mod, panel):
+    """A camera moved to the other side of an axis, looking at the same
+    point at the same angle."""
+    def cross(a, b):
+        return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+    def same(a, b, eps=1e-3):
+        return all(abs(x - y) <= eps for x, y in zip(a, b))
+
+    # --- the maths ---
+    check("flip: a point across X, across Y, half way round Z",
+          mod.flip_point((5, 3, 2), (1, 1, 0), "x") == (5, -1, 2)
+          and mod.flip_point((5, 3, 2), (1, 1, 0), "y") == (-3, 3, 2)
+          and mod.flip_point((5, 3, 2), (1, 1, 0), "z") == (-3, -1, 2))
+    s = math.sqrt(0.5)
+    rows = ((s, s, 0.0), (0.0, 0.0, 1.0), (s, -s, 0.0), (300.0, -300.0, 100.0))
+    for axis in mod.FLIP_AXES:
+        right, up, back, pos = mod.flip_rows(rows, (0.0, 0.0, 50.0), axis)
+        check("flip {}: still a camera, not a mirrored one (right x up = back)".format(axis),
+              same(cross(right, up), back) and same(up, mod.flip_vector(rows[1], axis))
+              and same(back, mod.flip_vector(rows[2], axis)), (right, up, back))
+    # A camera aimed at the pivot still aims at it from the other side.
+    _r, _u, back, pos = mod.flip_rows(rows, (0.0, 0.0, 50.0), "y")
+    check("flip: from (300, -300) to (-300, -300), still looking at the pivot",
+          same(pos, (-300.0, -300.0, 100.0)) and same(back, (-s, -s, 0.0)), (pos, back))
+
+    # --- every kind of camera in a scene ---
+    box = rt.Box(pos=rt.Point3(40, 20, 0), length=50, width=50, height=50)
+    box.name = "Flip_pivot"
+    makers = [("Targetcamera", lambda: rt.Targetcamera(target=rt.Targetobject())),
+              ("Freecamera", lambda: rt.Freecamera())]
+    for name in ("CoronaCam", "Physical"):
+        if getattr(rt, name, None) is not None:
+            makers.append((name, getattr(rt, name)))
+    made = []
+    for name, make in makers:
+        cam = make()
+        made.append(cam)
+        eye, aim = (340.0, -280.0, 160.0), (40.0, 20.0, 60.0)
+        if getattr(cam, "target", None) is not None:
+            cam.pos = rt.Point3(*eye)
+            cam.target.pos = rt.Point3(*aim)
+            cam.controller.roll_angle = 12.0
+        else:
+            d = mod._unit(tuple(a - e for a, e in zip(aim, eye)))
+            axes = mod.level_axes(d)
+            r, u = axes
+            tilt = math.radians(12.0)       # a roll of 12 degrees
+            r2 = tuple(math.cos(tilt) * a + math.sin(tilt) * b for a, b in zip(r, u))
+            u2 = cross(tuple(-v for v in d), r2)       # right x up = back
+            cam.transform = rt.Matrix3(rt.Point3(*r2), rt.Point3(*u2),
+                                       rt.Point3(*(-v for v in d)), rt.Point3(*eye))
+        shift_props = [p for p in mod.lens_props(cam) if "tilt" not in p.lower()]
+        for prop in shift_props:
+            rt.setProperty(cam, prop, 0.25)
+        right, direction, pos = mod.camera_axes(cam)
+        pitch, roll = mod.camera_angles(right, direction)
+        rt.clearUndoBuffer()
+        mod.flip_camera(cam, "y", (40.0, 20.0, 0.0))
+        right2, direction2, pos2 = mod.camera_axes(cam)
+        pitch2, roll2 = mod.camera_angles(right2, direction2)
+        tm = cam.transform
+        upright = same(cross(mod._vec(tm.row1), mod._vec(tm.row2)), mod._vec(tm.row3), 1e-2)
+        shifts = [rt.getProperty(cam, p) for p in shift_props]
+        check("flip {}: on the other side of Y through the object, same height".format(name),
+              same(pos2, (2 * 40.0 - 340.0, -280.0, 160.0)), pos2)
+        check("flip {}: looks the mirrored way, same tilt, roll the other way, not mirrored".format(name),
+              same(direction2, mod.flip_vector(direction, "y"), 1e-3)
+              and abs(pitch2 - pitch) < 0.01 and abs(roll2 + roll) < 0.05 and upright,
+              (pitch, roll, pitch2, roll2, upright))
+        check("flip {}: the sideways shift of the lens turns the other way".format(name),
+              all(abs(v + 0.25) < 1e-4 for v in shifts), shifts)
+        rt.execute("max undo")
+        check("flip {}: one undo takes it back".format(name),
+              same(mod.camera_axes(cam)[2], eye), mod.camera_axes(cam)[2])
+        mod.flip_camera(cam, "z", (40.0, 20.0, 0.0))
+        _r3, direction3, pos3 = mod.camera_axes(cam)
+        check("flip {}: half way round Z: across the object, looking back at it".format(name),
+              same(pos3, (80.0 - 340.0, 40.0 + 280.0, 160.0))
+              and same(direction3, (-direction[0], -direction[1], direction[2]), 1e-3)
+              and abs(mod.camera_angles(*mod.camera_axes(cam)[:2])[1] - roll) < 0.05, pos3)
+
+    # --- the panel ---
+    cam = made[0]
+    check("flip: three buttons and where the axis goes",
+          sorted(panel.flip_buttons) == ["x", "y", "z"]
+          and [panel.flip_pivot_combo.itemData(i) for i in range(2)] == ["camera", "object"])
+    rt.select(cam)
+    panel.flip_pivot_combo.setCurrentIndex(0)
+    for node in made:                       # every kind: its pivot is the point it looks at
+        aim = mod.camera_aim_point(node)
+        eye = mod.camera_axes(node)[2]
+        rt.select(node)
+        panel.flip_buttons["x"].click()
+        name = str(rt.classOf(node))
+        check("flip {}: around the camera's pivot the camera goes round, its aim stays".format(name),
+              aim is not None and same(mod.camera_aim_point(node), aim, 1e-2)
+              and same(mod.camera_axes(node)[2], mod.flip_point(eye, aim, "x"), 1e-2)
+              and panel.status_label.text().endswith("flipped across X. Ctrl+Z takes it back"),
+              (aim, mod.camera_aim_point(node), eye, mod.camera_axes(node)[2], panel.status_label.text()))
+    rt.select(cam)
+    before = mod.camera_axes(cam)[2]
+    panel.flip_pivot_combo.setCurrentIndex(1)
+    panel.flip_buttons["y"].click()
+    check("flip: around an object, with none selected, it says so",
+          panel.status_label.text() == "Select the object to flip the camera around",
+          panel.status_label.text())
+    rt.select(rt.Array(cam, box))
+    panel.flip_buttons["y"].click()
+    check("flip: around the selected object", same(mod.camera_axes(cam)[2], (80.0 - before[0], before[1], before[2])),
+          mod.camera_axes(cam)[2])
+    check("flip: the choice is remembered", mod.load_text("flip_pivot") == "object")
+    panel.flip_pivot_combo.setCurrentIndex(0)
+    rt.clearSelection()
+    for node in made:                       # a target goes with its camera
+        if rt.isValidNode(node):
+            rt.delete(node)
+    rt.delete(box)
+    rt.clearUndoBuffer()
+    panel.poll()
 
 
 def camera_checks(mod, panel):
@@ -1638,6 +1775,7 @@ try:
     check("panel created", panel is not None)
     pump(300)
     panel = section_checks(mod, panel)
+    button_checks(mod, panel)
     pump(300)
     geometry_checks(mod)
 
@@ -1711,6 +1849,7 @@ try:
     check("damaged settings fall back to the defaults", mod.load_state() == mod.default_state())
 
     camera_checks(mod, panel)
+    flip_checks(mod, panel)
     object_checks(mod, panel)
     frame_checks(mod, panel)
     mod, panel = review_checks(mod, panel)

@@ -1,5 +1,5 @@
 """
-Composer for 3ds Max  (a0.010)
+Composer for 3ds Max  (a0.011)
 
 Floating Qt panel that helps to compose a shot:
   - composition grids drawn over the viewport inside the render frame
@@ -47,7 +47,7 @@ import pymxs
 import qtmax
 from pymxs import runtime as rt
 
-VERSION = "a0.010"
+VERSION = "a0.011"
 # Render review: one call of the Claude Messages API (platform.claude.com/docs).
 # 3ds Max ships no Anthropic SDK and the panel is one file, so it is plain HTTPS.
 API_URL = "https://api.anthropic.com/v1/messages"
@@ -398,6 +398,27 @@ TR = {
         "Nothing has been rendered yet ({}).": "Пока ничего не отрендерено ({}).",
         "Rendered picture: {}, {} x {}": "Отрендеренная картинка: {}, {} x {}",
         "Show or hide this block": "Показать или скрыть этот блок",
+        "Flip": "Флип",
+        "Move the camera to the other side of an axis: it looks at the\n"
+        "same point from there at the same angle. One undo step.":
+            "Перенести камеру на другую сторону оси: оттуда она смотрит\n"
+            "на ту же точку под тем же углом. Отменяется одним шагом.",
+        "Across the X axis: the camera crosses to the other side of it":
+            "Через ось X: камера переходит на другую сторону от неё",
+        "Across the Y axis: the camera crosses to the other side of it":
+            "Через ось Y: камера переходит на другую сторону от неё",
+        "Half way round the upright Z axis": "На пол-оборота вокруг вертикальной оси Z",
+        "Camera pivot": "Пивот камеры",
+        "Selected object": "Выбранный объект",
+        "Where the axis goes through": "Через какую точку проходит ось",
+        "This camera has no target to flip around":
+            "У этой камеры нет цели, относительно которой перевернуть",
+        "Select a camera or look through one to flip it":
+            "Выберите камеру или смотрите через неё, чтобы перевернуть",
+        "Select the object to flip the camera around":
+            "Выберите объект, относительно которого перевернуть камеру",
+        "{} flipped across {}. Ctrl+Z takes it back": "{}: флип по {}. Ctrl+Z отменяет",
+        "Could not flip the camera: {}": "Не удалось перевернуть камеру: {}",
         "Text size": "Размер текста",
         "Panel": "Панель",
         "Review text": "Текст разбора",
@@ -673,6 +694,27 @@ TR = {
         "Nothing has been rendered yet ({}).": "Поки нічого не відрендерено ({}).",
         "Rendered picture: {}, {} x {}": "Відрендерена картинка: {}, {} x {}",
         "Show or hide this block": "Показати або сховати цей блок",
+        "Flip": "Фліп",
+        "Move the camera to the other side of an axis: it looks at the\n"
+        "same point from there at the same angle. One undo step.":
+            "Перенести камеру на інший бік осі: звідти вона дивиться\n"
+            "на ту саму точку під тим самим кутом. Скасовується одним кроком.",
+        "Across the X axis: the camera crosses to the other side of it":
+            "Через вісь X: камера переходить на інший бік від неї",
+        "Across the Y axis: the camera crosses to the other side of it":
+            "Через вісь Y: камера переходить на інший бік від неї",
+        "Half way round the upright Z axis": "На пів оберту навколо вертикальної осі Z",
+        "Camera pivot": "Півот камери",
+        "Selected object": "Вибраний об'єкт",
+        "Where the axis goes through": "Через яку точку проходить вісь",
+        "This camera has no target to flip around":
+            "У цієї камери немає цілі, відносно якої перевернути",
+        "Select a camera or look through one to flip it":
+            "Виберіть камеру або дивіться через неї, щоб перевернути",
+        "Select the object to flip the camera around":
+            "Виберіть об'єкт, відносно якого перевернути камеру",
+        "{} flipped across {}. Ctrl+Z takes it back": "{}: фліп по {}. Ctrl+Z скасовує",
+        "Could not flip the camera: {}": "Не вдалося перевернути камеру: {}",
         "Text size": "Розмір тексту",
         "Panel": "Панель",
         "Review text": "Текст розбору",
@@ -1979,6 +2021,118 @@ def fix_camera(cam, action):
     return done
 
 
+FLIP_AXES = ("x", "y", "z")
+# Lens properties that look the other way once a camera is on the other side.
+HORIZONTAL_LENS_PROPS = ("horizontalShift", "horizontalTilt",                 # Corona Camera
+                         "horizontal_shift", "horizontal_tilt_correction")    # Physical
+
+
+def flip_point(point, pivot, axis):
+    """A point moved to the other side of the world axis through `pivot`:
+    across the upright plane that holds an X or Y axis, or half way round an
+    upright Z axis."""
+    x, y, z = point
+    px, py, _pz = pivot
+    if axis == "x":
+        return (x, 2.0 * py - y, z)
+    if axis == "y":
+        return (2.0 * px - x, y, z)
+    return (2.0 * px - x, 2.0 * py - y, z)
+
+
+def lens_props(cam):
+    """The sideways shift and tilt properties this camera has, each once:
+    MAXScript also answers isProperty for spellings of the same property
+    (Corona Camera takes horizontal_shift for horizontalShift; seen in 3ds
+    Max 2026), so they are matched against the camera's own list."""
+    try:
+        own = set(str(name) for name in rt.getPropNames(cam))
+    except Exception:
+        return []
+    return [prop for prop in HORIZONTAL_LENS_PROPS if prop in own]
+
+
+def flip_vector(vector, axis):
+    x, y, z = vector
+    if axis == "x":
+        return (x, -y, z)
+    if axis == "y":
+        return (-x, y, z)
+    return (-x, -y, z)
+
+
+def flip_rows(rows, pivot, axis):
+    """The rows of a camera's transform once it stands on the other side of
+    the axis and looks at the same point from there at the same angle. Up
+    and the view direction move with it; the right side is worked out anew,
+    so the picture is a view from there, never a mirrored image."""
+    _right, up, back, pos = rows
+    up, back = flip_vector(up, axis), flip_vector(back, axis)
+    right = (up[1] * back[2] - up[2] * back[1], up[2] * back[0] - up[0] * back[2],
+             up[0] * back[1] - up[1] * back[0])
+    return (right, up, back, flip_point(pos, pivot, axis))
+
+
+def flip_camera(cam, axis, pivot):
+    """Move a camera node to the other side of the axis through pivot (a
+    point of the world), as one undo step. A camera with a target takes its
+    target along; across X or Y its roll and the sideways shift and tilt of
+    its lens turn the other way, as a view from the other side has them."""
+    if axis not in FLIP_AXES:
+        raise ValueError(axis)
+    across = axis != "z"                    # a reflection, not a half turn
+    with pymxs.undo(True, "Composer: flip the camera"):
+        target = getattr(cam, "target", None)
+        if target is not None:
+            # A look-at controller aims the camera: move the two ends.
+            target.pos = rt.Point3(*flip_point(_vec(target.pos), pivot, axis))
+            cam.pos = rt.Point3(*flip_point(_vec(cam.pos), pivot, axis))
+            controller = cam.controller
+            if across and rt.isProperty(controller, "roll_angle"):
+                controller.roll_angle = -float(controller.roll_angle)
+        else:
+            tm = cam.transform
+            rows = flip_rows((_vec(tm.row1), _vec(tm.row2), _vec(tm.row3), _vec(tm.row4)),
+                             pivot, axis)
+            cam.transform = rt.Matrix3(*[rt.Point3(*row) for row in rows])
+        if across:
+            for prop in lens_props(cam):
+                value = rt.getProperty(cam, prop)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    rt.setProperty(cam, prop, -value)
+    rt.redrawViews()
+
+
+def camera_aim_point(cam):
+    """The camera's pivot for a flip: the point it looks at, its target, else
+    the point at its target distance straight ahead (Free and Physical
+    cameras keep one). None when there is neither."""
+    target = getattr(cam, "target", None)
+    if target is not None:
+        return _vec(target.pos)
+    _right, direction, pos = camera_axes(cam)
+    distance = None
+    for prop in ("targetDistance", "target_distance"):
+        if rt.isProperty(cam, prop):
+            try:
+                distance = float(rt.getProperty(cam, prop))
+                break
+            except Exception:
+                pass
+    if not distance or distance <= 0:
+        return None
+    return tuple(p + d * distance for p, d in zip(pos, direction))
+
+
+def chosen_camera():
+    """The camera to flip: one selected in the scene, else the one the
+    viewport with the grids looks through."""
+    for node in rt.selection:
+        if rt.superClassOf(node) == rt.camera:
+            return node
+    return view_camera()
+
+
 def render_aspect():
     try:
         return float(rt.renderWidth) * float(rt.renderPixelAspect) / float(rt.renderHeight)
@@ -2374,6 +2528,16 @@ class Reviewer(QtCore.QObject):
             self.done.emit(ident, review, "")
         except Exception as e:
             self.done.emit(ident, None, str(e))
+
+
+class Button(QtWidgets.QPushButton):
+    """A push button that takes a click anywhere on it. Qt 5.15 (3ds Max
+    2021 - 2024) counts a click on the padding a stylesheet gives a button as
+    a miss (QTBUG-86587; tried: a click 3 px from the edge of a 30 x 26
+    button is lost in 3ds Max 2024, taken in 2026)."""
+
+    def hitButton(self, pos):
+        return self.rect().contains(pos)
 
 
 class GridOverlay(QtWidgets.QWidget):
@@ -2804,7 +2968,7 @@ class CustomDockWidgetTitleBar(QtWidgets.QWidget):
         self.apply_theme()
 
     def _button(self, slot):
-        button = QtWidgets.QPushButton()
+        button = Button()
         button.setCursor(Qt.PointingHandCursor)
         button.setFixedSize(26, 24)
         button.setIconSize(QtCore.QSize(14, 14))
@@ -3046,14 +3210,14 @@ class MirrorDialog(QtWidgets.QDialog):
         self.view = PictureView(self)
         self.caption = QtWidgets.QLabel("")
         self.caption.setObjectName("caption")
-        self.flip_btn = QtWidgets.QPushButton(tr("Mirror"))
+        self.flip_btn = Button(tr("Mirror"))
         self.flip_btn.setCheckable(True)
         self.flip_btn.setChecked(True)
         self.flip_btn.setToolTip(tr("Flip the picture left to right, or show it as rendered"))
         self.flip_btn.toggled.connect(lambda on: self.view.set_image(self.view._image, on))
-        refresh = QtWidgets.QPushButton(tr("Refresh"))
+        refresh = Button(tr("Refresh"))
         refresh.clicked.connect(self.refresh)
-        close = QtWidgets.QPushButton(tr("Close"))
+        close = Button(tr("Close"))
         close.clicked.connect(self.reject)
         buttons = QtWidgets.QHBoxLayout()
         buttons.addWidget(self.flip_btn)
@@ -3094,13 +3258,13 @@ class RegionDialog(QtWidgets.QDialog):
         hint = QtWidgets.QLabel(tr("Drag a rectangle over the part to review. "
                                    "The whole picture is still sent, as context."))
         hint.setObjectName("caption")
-        whole = QtWidgets.QPushButton(tr("Whole picture"))
+        whole = Button(tr("Whole picture"))
         whole.clicked.connect(self._whole)
-        ok = QtWidgets.QPushButton(tr("OK"))
+        ok = Button(tr("OK"))
         ok.setObjectName("primary")
         ok.setDefault(True)
         ok.clicked.connect(self.accept)
-        cancel = QtWidgets.QPushButton(tr("Cancel"))
+        cancel = Button(tr("Cancel"))
         cancel.clicked.connect(self.reject)
         buttons = QtWidgets.QHBoxLayout()
         buttons.addWidget(whole)
@@ -3152,11 +3316,11 @@ class KeyDialog(QtWidgets.QDialog):
         form.addRow(tr("Service"), self.provider_combo)
         form.addRow(tr("Model"), self.model_edit)
 
-        ok = QtWidgets.QPushButton(tr("OK"))
+        ok = Button(tr("OK"))
         ok.setObjectName("primary")
         ok.setDefault(True)
         ok.clicked.connect(self.accept)
-        cancel = QtWidgets.QPushButton(tr("Cancel"))
+        cancel = Button(tr("Cancel"))
         cancel.clicked.connect(self.reject)
         buttons = QtWidgets.QHBoxLayout()
         buttons.addStretch()
@@ -3277,7 +3441,7 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
         head = QtWidgets.QHBoxLayout()
         heading = QtWidgets.QLabel(tr("Grids"))
         heading.setObjectName("heading")
-        self.off_btn = QtWidgets.QPushButton(tr("All off"))
+        self.off_btn = Button(tr("All off"))
         self.off_btn.setCursor(Qt.PointingHandCursor)
         self.off_btn.setToolTip(tr("Take every grid off the viewport"))
         self.off_btn.clicked.connect(self.all_off)
@@ -3331,6 +3495,7 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
         self.hints_layout.setContentsMargins(10, 8, 10, 8)
         self.hints_layout.setSpacing(8)
         main_layout.addWidget(card)
+        main_layout.addLayout(self._flip_row())
 
         # --- Hints for the selected objects ---
         heading = QtWidgets.QLabel(tr("Selected objects"))
@@ -3490,7 +3655,7 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
     def _section_button(self, key, title):
         """The heading of a block that folds away: a click shows or hides the
         block under it. What it hides is added to self._sections[key][1]."""
-        button = QtWidgets.QPushButton(title)
+        button = Button(title)
         button.setObjectName("section")
         button.setCursor(Qt.PointingHandCursor)
         button.setFocusPolicy(Qt.NoFocus)
@@ -3514,7 +3679,7 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
             save_text("section_" + key, "open" if on else "")
 
     def _mini_button(self, text, slot, tooltip=""):
-        button = QtWidgets.QPushButton(text)
+        button = Button(text)
         button.setObjectName("mini")
         button.setCursor(Qt.PointingHandCursor)
         if tooltip:
@@ -3528,13 +3693,13 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(6)
 
-        swatch = QtWidgets.QPushButton()
+        swatch = Button()
         swatch.setFixedSize(18, 18)
         swatch.setCursor(Qt.PointingHandCursor)
         swatch.setToolTip(tr("Colour of the lines"))
         swatch.clicked.connect(lambda _=False, k=key: self.pick_color(k))
 
-        toggle = QtWidgets.QPushButton(title)
+        toggle = Button(title)
         toggle.setObjectName("row")
         toggle.setCheckable(True)
         toggle.setChecked(grid["on"])
@@ -3546,7 +3711,7 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
         row.addWidget(toggle, 1)
         widgets = {"swatch": swatch, "toggle": toggle, "flip": None}
         if variants > 1:
-            flip = QtWidgets.QPushButton()
+            flip = Button()
             flip.setObjectName("flat")
             flip.setCursor(Qt.PointingHandCursor)
             flip.setIconSize(QtCore.QSize(16, 16))
@@ -3595,7 +3760,7 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
         layout.addWidget(spin, 1)
         buttons = []
         for step in (spin.stepDown, spin.stepUp):
-            button = QtWidgets.QPushButton()
+            button = Button()
             button.setObjectName("step")
             button.setCursor(Qt.PointingHandCursor)
             button.setFocusPolicy(Qt.NoFocus)
@@ -3606,6 +3771,66 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
             buttons.append(button)
         self._steppers.append((spin, buttons[0], buttons[1]))   # themed in apply_theme
         return box
+
+    def _flip_row(self):
+        """Under the camera hints: move the camera to the other side of an
+        axis, to look at the same point from there at the same angle."""
+        row = QtWidgets.QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        label = QtWidgets.QLabel(tr("Flip"))
+        label.setObjectName("caption")
+        label.setToolTip(tr("Move the camera to the other side of an axis: it looks at the\n"
+                            "same point from there at the same angle. One undo step."))
+        row.addWidget(label)
+        self.flip_buttons = {}
+        tips = {"x": tr("Across the X axis: the camera crosses to the other side of it"),
+                "y": tr("Across the Y axis: the camera crosses to the other side of it"),
+                "z": tr("Half way round the upright Z axis")}
+        for axis in FLIP_AXES:
+            button = self._mini_button(axis.upper(), lambda _=False, a=axis: self.flip_camera(a),
+                                       tips[axis])
+            button.setFixedWidth(30)
+            row.addWidget(button)
+            self.flip_buttons[axis] = button
+        row.addStretch()
+        self.flip_pivot_combo = QuietCombo()
+        self.flip_pivot_combo.addItem(tr("Camera pivot"), "camera")
+        self.flip_pivot_combo.addItem(tr("Selected object"), "object")
+        if load_text("flip_pivot") == "object":
+            self.flip_pivot_combo.setCurrentIndex(1)
+        self.flip_pivot_combo.setToolTip(tr("Where the axis goes through"))
+        self.flip_pivot_combo.currentIndexChanged.connect(
+            lambda _i: save_text("flip_pivot", self.flip_pivot_combo.currentData()))
+        row.addWidget(self.flip_pivot_combo)
+        return row
+
+    def flip_camera(self, axis):
+        """An X / Y / Z button: the selected camera (else the one of the
+        viewport) to the other side of that axis, through its own pivot or
+        through the pivot of the selected object."""
+        try:
+            cam = chosen_camera()
+            if cam is None:
+                self.set_status(tr("Select a camera or look through one to flip it"), warn=True)
+                return
+            if self.flip_pivot_combo.currentData() == "object":
+                around = subjects()
+                if not around:
+                    self.set_status(tr("Select the object to flip the camera around"), warn=True)
+                    return
+                pivot = _vec(around[0].pos)
+            else:
+                pivot = camera_aim_point(cam)
+                if pivot is None:
+                    self.set_status(tr("This camera has no target to flip around"), warn=True)
+                    return
+            flip_camera(cam, axis, pivot)
+            self.set_status(tr("{} flipped across {}. Ctrl+Z takes it back").format(
+                cam.name, axis.upper()))
+        except Exception as e:
+            self.set_status(tr("Could not flip the camera: {}").format(e), warn=True)
+        self.poll_camera()
 
     def _mirror_row(self):
         """Under the grids: the shot flipped left to right, to see it afresh."""
@@ -3775,7 +4000,8 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
         # line of text, the padding and the border of the stylesheet.
         height = max(18, line_height(self._font_size)) + 8
         for control in (self.review_btn, self.pins_btn, self.area_btn,
-                        self.language_combo, self.focus_combo,
+                        self.language_combo, self.focus_combo, self.flip_pivot_combo,
+                        *self.flip_buttons.values(),
                         self.mirror_btn, self.mirror_render_btn):
             control.setFixedHeight(height)
         self._size_gamma_field()
@@ -4104,7 +4330,7 @@ class ComposerDockWidget(QtWidgets.QDockWidget):
                 buttons = QtWidgets.QHBoxLayout()
                 buttons.setSpacing(6)
                 for label, action in hint["fixes"]:
-                    button = QtWidgets.QPushButton(tr(label))
+                    button = Button(tr(label))
                     button.setObjectName("mini")
                     button.setCursor(Qt.PointingHandCursor)
                     if action in FIX_LABELS:

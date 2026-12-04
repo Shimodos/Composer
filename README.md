@@ -43,6 +43,9 @@ Everything in step 1 works without a network and without any key.
   and all, to see the composition afresh; *Render…* opens the rendered picture flipped,
   read from the frame buffer of Corona (V-Ray is written from its documentation and not
   tried yet). The field next to them sets the gamma of both, 2.2 by default.
+- **Flip the camera** across X or Y (or half way round Z) to see the same shot from the
+  other side: the camera moves and looks at the same point at the same angle. The axis
+  goes through the camera's pivot (its target) or through the selected object.
 - **Camera hints** for the camera the viewport looks through: tilted horizon, converging
   verticals, lens, height. Buttons level the camera or switch on the automatic vertical
   tilt of a Corona Camera or a Physical Camera.
@@ -70,6 +73,7 @@ Everything in step 1 works without a network and without any key.
 | See the shot mirrored | *Viewport* and *Render…* in the mirror row under *Crop* |
 | Show an issue of a review on the viewport | click its text, or its pin |
 | Fix the horizon or the verticals | button under the hint |
+| See the shot from the other side | *Flip X / Y / Z* under the camera hints |
 | Move decor to the grid | select it, then *To line* or *To point* |
 | Check the edges and the balance | *Check* under *Whole frame* |
 | Language of the panel | *EN / UK / RU* button in the title bar |

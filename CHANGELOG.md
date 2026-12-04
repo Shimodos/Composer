@@ -1,5 +1,19 @@
 # Changelog
 
+## a0.011
+
+### Camera
+- **Flip the camera** across X or Y, or half way round Z: it moves to the other side and
+  looks at the same point at the same angle, a view from there rather than a mirrored
+  picture. The axis goes through the camera's pivot (the point it looks at: its target,
+  or the point at its target distance) or through the pivot of the selected object. A
+  camera with a target takes it along; across X or Y the roll and the sideways shift and
+  tilt of the lens turn the other way. One undo step.
+
+### Panel
+- Buttons take a click anywhere on them: in 3ds Max 2021 - 2024 (Qt 5.15) a click near the
+  edge of a styled button was lost.
+
 ## a0.010
 
 ### Panel
